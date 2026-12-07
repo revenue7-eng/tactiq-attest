@@ -226,7 +226,25 @@ pub fn recover(tpm: &dyn StopTpm, lift: &Lift) -> Result<Transition, TransitionE
     if target == from {
         return Ok(Transition::AlreadyThere { at: from });
     }
-    move_to(tpm, State::Running)
+    let done = move_to(tpm, State::Running)?;
+    // The release was checked for `target`; another TPM writer, which the
+    // admin lock does not hold, may have moved the counter in between. Success
+    // is reported only for a value the gate actually opens.
+    let at = match done {
+        Transition::Changed { to, .. } => to,
+        Transition::AlreadyThere { at } => at,
+    };
+    match gate(lift, at) {
+        Ok(Gate::Open) => Ok(done),
+        Ok(g) => Err(TransitionError {
+            message: format!(
+                "the counter reached {at}, not the released {target}: another writer moved it; \
+                 the gate is closed at {at} ({g:?})"
+            ),
+            now: Some(at),
+        }),
+        Err(e) => Err(TransitionError { message: e, now: Some(at) }),
+    }
 }
 
 /// Bring a freshly defined counter to the wanted state. Same rule: at most
@@ -562,6 +580,22 @@ mod tests {
         let e = trip(&t).unwrap_err();
         assert_eq!(e.now, Some(6));
         assert_eq!(state_of(6), State::Running, "the operator must be told the agent runs");
+    }
+
+    #[test]
+    fn recover_never_reports_success_while_the_gate_stays_closed() {
+        // recover reads 5 and checks the release for 6. Before move_to reads
+        // the counter again, another TPM writer (no admin lock) moves it to 7.
+        let t = Fake::at(5);
+        t.bump_before_read.set(Some((2, 2)));
+        let r = FakeRelease::signed("device-A", 6);
+        let res = recover(&t, &lift(&r));
+        let open = admit(&t, &ctx_with(&r), [0; 32]).unwrap() == Admission::Allow;
+        assert!(
+            res.is_err() || open,
+            "recover reported {res:?}, but at counter {} the gate refuses every call",
+            t.counter.get()
+        );
     }
 
     #[test]

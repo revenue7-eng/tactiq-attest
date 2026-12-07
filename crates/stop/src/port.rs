@@ -164,6 +164,9 @@ pub mod fake {
         pub double_increment: Cell<bool>,
         /// The certify names this index instead of the stop counter.
         pub certify_other_index: Cell<bool>,
+        /// Another writer advances the counter by `by` just before read `n`
+        /// (1-based), outside any lock the service holds.
+        pub bump_before_read: Cell<Option<(u32, u64)>>,
         pub certified: RefCell<Vec<[u8; 32]>>,
         pub quoted: RefCell<Vec<[u8; 32]>>,
     }
@@ -180,6 +183,7 @@ pub mod fake {
                 move_before_certify: Cell::new(false),
                 double_increment: Cell::new(false),
                 certify_other_index: Cell::new(false),
+                bump_before_read: Cell::new(None),
                 certified: RefCell::new(Vec::new()),
                 quoted: RefCell::new(Vec::new()),
             }
@@ -190,6 +194,11 @@ pub mod fake {
         fn read_counter(&self) -> R<u64> {
             let n = self.reads.get() + 1;
             self.reads.set(n);
+            if let Some((at, by)) = self.bump_before_read.get() {
+                if n == at {
+                    self.counter.set(self.counter.get() + by);
+                }
+            }
             if self.fail_reads_from.get().is_some_and(|k| n >= k) {
                 return Err("fake: TPM busy".into());
             }
