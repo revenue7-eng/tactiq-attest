@@ -1,5 +1,6 @@
-//! The kernel's IMA measurement list, binary form, replayed into PCR 10 of the
-//! SHA-256 bank.
+//! The kernel's IMA measurement list, binary form, replayed into the PCRs it
+//! extends in the SHA-256 bank: PCR 10 by default, and whatever a `pcr=` rule
+//! of the policy names (TactiQ OS puts data reads in 11 and 12).
 //!
 //! The file is `/sys/kernel/security/ima/binary_runtime_measurements` (template
 //! digest SHA-1, 20 bytes) or, on kernels with per-bank lists,
@@ -8,7 +9,7 @@
 //!
 //!     pcr u32 | template digest | name_len u32 | name | data_len u32 | data
 //!
-//! For the SHA-256 bank the kernel extends PCR 10 with SHA-256 of `data`,
+//! For the SHA-256 bank the kernel extends the entry's PCR with SHA-256 of `data`,
 //! whatever the digest length in the file, and with 32 bytes of 0xFF for a
 //! violation, whose digest in the file is all zero. The digest in the file is
 //! checked against `data` so a list edited without fixing the digests is
@@ -22,10 +23,9 @@
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-/// The PCR IMA extends with its default policy. An entry for another PCR is
-/// refused rather than skipped: a list that measures elsewhere is not the one
-/// this check knows how to read.
-pub const IMA_PCR: u32 = 10;
+/// The highest PCR index; an entry naming a higher one is not from a TPM 2.0
+/// list.
+const MAX_PCR: u32 = 23;
 
 /// A list larger than this is not a measurement list of one boot of a device.
 pub const MAX_LIST: usize = 64 << 20;
@@ -33,7 +33,9 @@ const MAX_FIELD: usize = 1 << 20;
 
 #[derive(Debug)]
 pub struct Entry {
-    /// What the kernel extended PCR 10 with for this entry (SHA-256 bank).
+    /// The PCR this entry extended.
+    pub pcr: u32,
+    /// What the kernel extended the PCR with for this entry (SHA-256 bank).
     pub extend: [u8; 32],
     pub name: String,
     pub violation: bool,
@@ -72,8 +74,8 @@ fn parse_with(b: &[u8], dlen: usize) -> Result<Vec<Entry>, String> {
         let n = out.len() + 1;
         let ctx = |e: String| format!("IMA list entry {n}: {e}");
         let pcr = u32le(b, &mut at, "pcr").map_err(ctx)?;
-        if pcr != IMA_PCR {
-            return Err(ctx(format!("PCR {pcr}; this check reads a list for PCR {IMA_PCR} only")));
+        if pcr > MAX_PCR {
+            return Err(ctx(format!("PCR {pcr}, out of range")));
         }
         let digest = take(b, &mut at, dlen, "template digest").map_err(ctx)?;
         let nl = u32le(b, &mut at, "name length").map_err(ctx)? as usize;
@@ -102,7 +104,7 @@ fn parse_with(b: &[u8], dlen: usize) -> Result<Vec<Entry>, String> {
             }
         }
         let extend: [u8; 32] = if violation { [0xFF; 32] } else { Sha256::digest(data).into() };
-        out.push(Entry { extend, name, violation, path: template_path(data) });
+        out.push(Entry { pcr, extend, name, violation, path: template_path(data) });
     }
     Ok(out)
 }
@@ -125,18 +127,23 @@ pub fn parse(b: &[u8]) -> Result<(Vec<Entry>, usize), String> {
     }
 }
 
-/// PCR 10 after each prefix: element k is the value after the first k entries,
-/// so element 0 is the reset value.
-pub fn replay(entries: &[Entry]) -> Vec<[u8; 32]> {
+/// The values of `pcrs` after each prefix of the list: element k holds them
+/// after the first k entries, in the order of `pcrs`, so element 0 is the reset
+/// value of each. The kernel appends and extends in one step, so at any moment
+/// the PCRs equal the replay of the list as it then stood; entries for PCRs not
+/// in `pcrs` move none of them.
+pub fn replay(entries: &[Entry], pcrs: &[u32]) -> Vec<Vec<[u8; 32]>> {
     let mut v = Vec::with_capacity(entries.len() + 1);
-    let mut pcr = [0u8; 32];
-    v.push(pcr);
+    let mut cur = vec![[0u8; 32]; pcrs.len()];
+    v.push(cur.clone());
     for e in entries {
-        let mut h = Sha256::new();
-        h.update(pcr);
-        h.update(e.extend);
-        pcr = h.finalize().into();
-        v.push(pcr);
+        if let Some(j) = pcrs.iter().position(|&p| p == e.pcr) {
+            let mut h = Sha256::new();
+            h.update(cur[j]);
+            h.update(e.extend);
+            cur[j] = h.finalize().into();
+        }
+        v.push(cur.clone());
     }
     v
 }
@@ -147,6 +154,10 @@ pub mod tests {
 
     /// One ima-ng entry for `path` with file digest `fd`, as the kernel writes it.
     pub fn ng_entry(path: &str, fd: &[u8; 32], dlen: usize) -> Vec<u8> {
+        ng_entry_pcr(10, path, fd, dlen)
+    }
+
+    pub fn ng_entry_pcr(pcr: u32, path: &str, fd: &[u8; 32], dlen: usize) -> Vec<u8> {
         let mut f1 = b"sha256:\0".to_vec();
         f1.extend_from_slice(fd);
         let mut f2 = path.as_bytes().to_vec();
@@ -156,7 +167,7 @@ pub mod tests {
             data.extend_from_slice(&(f.len() as u32).to_le_bytes());
             data.extend_from_slice(f);
         }
-        let mut e = IMA_PCR.to_le_bytes().to_vec();
+        let mut e = pcr.to_le_bytes().to_vec();
         if dlen == 20 {
             e.extend_from_slice(&Sha1::digest(&data));
         } else {
@@ -180,10 +191,10 @@ pub mod tests {
         let (a, la) = parse(&list(20)).unwrap();
         let (b, lb) = parse(&list(32)).unwrap();
         assert_eq!((la, lb), (20, 32));
-        assert_eq!(replay(&a), replay(&b), "the SHA-256 bank does not depend on the file's digest form");
+        assert_eq!(replay(&a, &[10]), replay(&b, &[10]), "the SHA-256 bank does not depend on the file's digest form");
         assert_eq!(a[1].path.as_deref(), Some("/opt/tactiq/bin/tactiq-agent"));
-        assert_eq!(replay(&a).len(), 3);
-        assert_eq!(replay(&a)[0], [0; 32]);
+        assert_eq!(replay(&a, &[10]).len(), 3);
+        assert_eq!(replay(&a, &[10])[0], vec![[0; 32]]);
     }
 
     #[test]
@@ -204,10 +215,28 @@ pub mod tests {
     }
 
     #[test]
-    fn another_pcr_or_a_cut_list_is_refused() {
+    fn each_pcr_replays_only_its_own_entries() {
+        let mut b = ng_entry_pcr(10, "/usr/bin/a", &[1; 32], 20);
+        b.extend(ng_entry_pcr(11, "/data/tactiq/vault/x", &[2; 32], 20));
+        b.extend(ng_entry_pcr(10, "/usr/bin/b", &[3; 32], 20));
+        let (e, _) = parse(&b).unwrap();
+        assert_eq!(e.iter().map(|x| x.pcr).collect::<Vec<_>>(), vec![10, 11, 10]);
+        let both = replay(&e, &[10, 11]);
+        let ten = replay(&e, &[10]);
+        let eleven = replay(&e, &[11]);
+        for k in 0..=3 {
+            assert_eq!(both[k], vec![ten[k][0], eleven[k][0]]);
+        }
+        assert_eq!(ten[2], ten[1], "an entry for PCR 11 does not move PCR 10");
+        assert_eq!(eleven[1], eleven[0], "nor the other way round");
+        assert_ne!(eleven[2], eleven[1]);
+    }
+
+    #[test]
+    fn an_out_of_range_pcr_or_a_cut_list_is_refused() {
         let mut b = list(20);
-        b[0] = 11;
-        assert!(parse(&b).unwrap_err().contains("PCR 11"));
+        b[0] = 24;
+        assert!(parse(&b).unwrap_err().contains("PCR 24"));
         let b = list(20);
         assert!(parse(&b[..b.len() - 1]).is_err());
         assert!(parse(&[]).is_err());
