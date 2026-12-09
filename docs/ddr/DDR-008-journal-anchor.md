@@ -57,6 +57,17 @@ action that happened and left no trace.
    `A = SHA-256("tactiq-journal-anchor/1" || len(J) || J || ctx || seq_be64 || head)`.
    The TPM computes `NV = SHA-256(NV || A)`.
 
+   `J` is 1 to 32 bytes of `a-z`, `0-9`, `_` and `-`, and `len(J)` is one
+   byte. `head` is the SHA-256 of the line of record `seq`, its bytes without
+   the newline. Before its first extend the index reads as 32 zero bytes.
+   The rule every anchored journal's lines follow (record prefix
+   `{"seq":<n>,"prev":"<64 hex>"`, `seq` from 1 with no gap, `prev` of the
+   first record 64 zeros, a torn line accepted only before a
+   `journal_tail_incomplete` record) is written in `attest-anchor`
+   (`journal.rs`), taken from the witness, which writes exactly that. It is
+   stricter than the witness's own chain check, and it is the one a
+   verifier applies. The rest of a line is the writer's.
+
 3. **The anchor service keeps a ledger and writes it before the TPM.** For
    every anchor it appends `{J, ctx, seq, head, A}` to its own append-only
    ledger, then extends. The journals carry no line written by the service;
@@ -301,6 +312,12 @@ action that happened and left no trace.
   index whose write is bound to the service: a policy on the index rather
   than a password, since a password kept on the device is read by the same
   root that could extend. That is a later record.
+- **A journal started again.** Anchors of one journal name must rise in
+  `seq` across the ledger. A journal deleted and begun again from `seq` 1
+  leaves the earlier anchors pointing at records that no longer exist, and
+  the verifier reports the journal as cut; that is the right answer for a
+  deletion. There is no rotation of journals today; one would need an
+  amendment, not an exception in the verifier.
 - **The burst of the epoch bucket.** 3 is a guess at how many honest
   gateway restarts come close together (an update, a fault, a manual
   restart); like the shares, it changes by amendment once a site exists.

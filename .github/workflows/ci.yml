@@ -21,6 +21,8 @@ jobs:
       - run: cargo build -p attest-appraise --release --target wasm32-unknown-unknown
       # attest-stop is parsed by whoever checks a device, browser included.
       - run: cargo build -p attest-stop --release --target wasm32-unknown-unknown
+      # attest-anchor replays a ledger for whoever checks a device, browser included.
+      - run: cargo build -p attest-anchor --release --target wasm32-unknown-unknown
 
   # The registrar is its own workspace (tools/registrar/Cargo.toml), so
   # `cargo test --workspace` above does not reach it.

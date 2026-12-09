@@ -1,0 +1,17 @@
+[package]
+name = "attest-anchor"
+version = "0.1.0"
+edition.workspace = true
+description = "Journal anchor of DDR-008: ledger lines, the witness journal rule, replay against the TPM extend index"
+license.workspace = true
+publish = false
+
+[lib]
+name = "attest_anchor"
+path = "src/lib.rs"
+
+# One dependency, sha2, like attest-stop: pure computation, builds for wasm32.
+# The anchor service uses this crate to write the ledger, and whoever checks a
+# device uses it to read the ledger and the journals, browser included.
+[dependencies]
+sha2 = "0.10"
