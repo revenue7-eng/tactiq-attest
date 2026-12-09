@@ -9,6 +9,8 @@
 //! * the anchor digest `A` and the extend step (this module);
 //! * the anchor service's ledger, line by line (`ledger`);
 //! * the rule a witness journal line follows (`journal`);
+//! * what a ledger says the index must hold, the one place that decides it
+//!   (`state`);
 //! * the replay of a ledger against a value the TPM certified, and what it
 //!   says per journal (`replay`).
 //!
@@ -42,6 +44,7 @@ use sha2::{Digest, Sha256};
 pub mod journal;
 pub mod ledger;
 pub mod replay;
+pub mod state;
 
 #[cfg(test)]
 mod tests;

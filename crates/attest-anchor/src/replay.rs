@@ -22,11 +22,11 @@
 //! sealed. It says nothing of records after that; they are counted, and
 //! that is all.
 
-use std::collections::BTreeMap;
 
 use crate::journal::Journal;
 use crate::ledger::{Anchor, Entry, Note};
-use crate::{extend, hex, NV_INITIAL};
+use crate::hex;
+use crate::state::expected;
 
 /// Which replay the certified value equals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,56 +92,31 @@ impl Verdict {
 /// it) and compare each named journal. `journals` pairs a name with the
 /// journal given under it; a name may appear once.
 pub fn replay(ledger: &[Entry], certified: &[u8; 32], journals: &[(&str, &Journal)]) -> Result<Verdict, String> {
-    // 1. strictly increasing seq per journal, over the whole ledger
-    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
-    for e in ledger {
-        if let Entry::Anchor(a) = e {
-            if let Some(&p) = last.get(a.journal.as_str()) {
-                if a.seq <= p {
-                    return Err(format!("ledger: anchor of {} at seq {} after seq {p}", a.journal, a.seq));
-                }
-            }
-            last.insert(&a.journal, a.seq);
-        }
-    }
-
-    // 2. current segment
-    let cut = ledger.iter().rposition(|e| matches!(e, Entry::Note(Note::Break { .. })));
-    let (start, segment_from) = match cut {
-        Some(i) => match &ledger[i] {
-            Entry::Note(Note::Break { observed }) => (*observed, i + 1),
-            _ => unreachable!(),
-        },
-        None => (NV_INITIAL, 0),
-    };
-    let segment: Vec<&Anchor> = ledger[segment_from..]
+    // 1, 2. seq per journal and the current segment: one place decides
+    let x = expected(ledger)?;
+    let segment: Vec<&Anchor> = ledger[x.segment_from..]
         .iter()
         .filter_map(|e| if let Entry::Anchor(a) = e { Some(a) } else { None })
         .collect();
-    let before: Vec<&Anchor> = ledger[..segment_from]
+    let before: Vec<&Anchor> = ledger[..x.segment_from]
         .iter()
         .filter_map(|e| if let Entry::Anchor(a) = e { Some(a) } else { None })
         .collect();
 
     // 3. the certified value
-    let mut v = start;
-    let mut all_but_last = start;
-    for (i, a) in segment.iter().enumerate() {
-        if i + 1 == segment.len() {
-            all_but_last = v;
-        }
-        v = extend(&v, &a.a);
-    }
-    let (nv_match, covered): (NvMatch, &[&Anchor]) = if *certified == v {
+    let (nv_match, covered): (NvMatch, &[&Anchor]) = if *certified == x.full {
         (NvMatch::Whole, &segment[..])
-    } else if !segment.is_empty() && *certified == all_but_last {
+    } else if x.before_last.is_some_and(|(b, _)| *certified == b) {
         (NvMatch::AllButLast, &segment[..segment.len() - 1])
     } else {
         return Err(format!(
             "mismatch: the TPM holds {}, the ledger replays to {}{}",
             hex(certified),
-            hex(&v),
-            if segment.is_empty() { String::new() } else { format!(" (or {} without its last anchor)", hex(&all_but_last)) }
+            hex(&x.full),
+            match x.before_last {
+                None => String::new(),
+                Some((b, _)) => format!(" (or {} without its last anchor)", hex(&b)),
+            }
         ));
     };
     let untaken = match nv_match {
@@ -150,7 +125,7 @@ pub fn replay(ledger: &[Entry], certified: &[u8; 32], journals: &[(&str, &Journa
     };
 
     // 4, 5. per journal
-    let mut names: Vec<&str> = last.keys().copied().collect();
+    let mut names: Vec<&str> = x.last.keys().map(String::as_str).collect();
     for (n, _) in journals {
         if !names.contains(n) {
             names.push(n);
@@ -206,6 +181,5 @@ pub fn replay(ledger: &[Entry], certified: &[u8; 32], journals: &[(&str, &Journa
             _ => None,
         })
         .collect();
-    let breaks = ledger.iter().filter(|e| matches!(e, Entry::Note(Note::Break { .. }))).count();
-    Ok(Verdict { nv_match, untaken, breaks, notes, journals: out })
+    Ok(Verdict { nv_match, untaken, breaks: x.breaks, notes, journals: out })
 }

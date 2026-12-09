@@ -4,7 +4,7 @@
 //! receipt tests, not here.
 
 use crate::journal::{parse_journal, Journal};
-use crate::ledger::{parse_ledger, Anchor, Entry, Note, Stamp};
+use crate::ledger::{parse_ledger, Anchor, Bucket, Entry, Note, Stamp};
 use crate::replay::{replay, NvMatch, Parting};
 use crate::*;
 
@@ -36,7 +36,7 @@ fn parse(b: &[u8]) -> Journal {
 }
 
 fn anchor(j: &str, journal: &Journal, seq: u64) -> Entry {
-    Entry::Anchor(Anchor::new(j, CTX, seq, journal.head_at(seq).unwrap(), S).unwrap())
+    Entry::Anchor(Anchor::new(Bucket::Shared, j, CTX, seq, journal.head_at(seq).unwrap(), S).unwrap())
 }
 
 /// What the TPM holds after extending every anchor in `ledger` (after the
@@ -260,6 +260,13 @@ fn ledger_round_trip_and_refusals() {
     assert!(parse_ledger(b"epoch gateway 08040 1 1 0\n").is_err());
     assert!(parse_ledger(b"stamp witness\n").is_err());
     assert!(parse_ledger(b"note other words\n").is_err());
+
+    // the bucket is read back, and an unknown one refused
+    let g = Entry::Anchor(Anchor::new(Bucket::Gateway, "gateway", CTX, 3, w.head_at(3).unwrap(), S).unwrap());
+    let gl = ledger_text(std::slice::from_ref(&g));
+    assert_eq!(parse_ledger(&gl).unwrap().entries, vec![g]);
+    let bad = String::from_utf8(gl).unwrap().replacen("anchor gateway", "anchor nowhere", 1);
+    assert!(parse_ledger(bad.as_bytes()).unwrap_err().contains("unknown bucket"));
 
     // seq going back is refused by the replay
     let l = vec![anchor("witness", &w, 3), anchor("witness", &w, 2)];

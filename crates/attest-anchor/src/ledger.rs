@@ -4,7 +4,7 @@
 //! hex, numbers in canonical decimal, each line ended by `\n`:
 //!
 //! ```text
-//! anchor <J> <ctx> <seq> <head> <A> <clock> <reset> <restart>
+//! anchor <bucket> <J> <ctx> <seq> <head> <A> <clock> <reset> <restart>
 //! epoch  <J> <value> <clock> <reset> <restart>
 //! note   break <observed>
 //! note   empty|refused|tpm <words>
@@ -13,8 +13,13 @@
 //! (Shown aligned; on disk there is exactly one space between fields.)
 //!
 //! * `anchor`: the service extended the index with `A` for journal `J` up to
-//!   record `seq`, whose line hashes to `head`. `A` must follow from the other
-//!   fields, or the ledger is refused: a verifier does not take `A` on trust.
+//!   record `seq`, whose line hashes to `head`, spending a token of `bucket`
+//!   (`gateway` for a gateway `call_started` sealed at once, `shared` for
+//!   everything else). `A` must follow from `J`, `ctx`, `seq` and `head`, or
+//!   the ledger is refused: a verifier does not take `A` on trust. The
+//!   bucket is not in `A`; the service needs it to recompute its levels
+//!   (decision 15), the verifier does not read it.
+//! * `epoch` entries spend from the epoch bucket.
 //! * `epoch`: the service granted journal `J` (the gateway) epoch `value` by
 //!   incrementing its counter. Not part of the replay.
 //! * `note`: something the service saw and wrote down. A note is the
@@ -38,8 +43,35 @@ pub struct Stamp {
     pub restart_count: u32,
 }
 
+/// The bucket an anchor's token came from (DDR-008 decision 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Bucket {
+    /// A gateway `call_started`, sealed at once.
+    Gateway,
+    /// Every other anchor.
+    Shared,
+}
+
+impl Bucket {
+    pub fn name(self) -> &'static str {
+        match self {
+            Bucket::Gateway => "gateway",
+            Bucket::Shared => "shared",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "gateway" => Ok(Bucket::Gateway),
+            "shared" => Ok(Bucket::Shared),
+            _ => Err(format!("unknown bucket {s:?}")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
+    pub bucket: Bucket,
     pub journal: String,
     pub ctx: [u8; 32],
     pub seq: u64,
@@ -92,9 +124,9 @@ impl Anchor {
     }
 
     /// Build an anchor entry; `A` is computed here, never passed in.
-    pub fn new(journal: &str, ctx: [u8; 32], seq: u64, head: [u8; 32], stamp: Stamp) -> Result<Self, String> {
+    pub fn new(bucket: Bucket, journal: &str, ctx: [u8; 32], seq: u64, head: [u8; 32], stamp: Stamp) -> Result<Self, String> {
         let a = anchor_digest(journal, &ctx, seq, &head)?;
-        Ok(Anchor { journal: journal.to_string(), ctx, seq, head, a, stamp })
+        Ok(Anchor { bucket, journal: journal.to_string(), ctx, seq, head, a, stamp })
     }
 }
 
@@ -105,7 +137,8 @@ impl Entry {
             Entry::Anchor(x) => {
                 x.check()?;
                 format!(
-                    "anchor {} {} {} {} {} {} {} {}",
+                    "anchor {} {} {} {} {} {} {} {} {}",
+                    x.bucket.name(),
                     x.journal,
                     hex(&x.ctx),
                     x.seq,
@@ -157,17 +190,18 @@ fn parse_line(line: &str) -> Result<Entry, String> {
     let f: Vec<&str> = line.split(' ').collect();
     match f[0] {
         "anchor" => {
-            if f.len() != 9 {
-                return Err(format!("anchor: {} fields, want 9", f.len()));
+            if f.len() != 10 {
+                return Err(format!("anchor: {} fields, want 10", f.len()));
             }
-            check_journal_name(f[1])?;
+            check_journal_name(f[2])?;
             let x = Anchor {
-                journal: f[1].to_string(),
-                ctx: parse_hex32(f[2])?,
-                seq: parse_dec(f[3])?,
-                head: parse_hex32(f[4])?,
-                a: parse_hex32(f[5])?,
-                stamp: stamp(&f[6..9])?,
+                bucket: Bucket::parse(f[1])?,
+                journal: f[2].to_string(),
+                ctx: parse_hex32(f[3])?,
+                seq: parse_dec(f[4])?,
+                head: parse_hex32(f[5])?,
+                a: parse_hex32(f[6])?,
+                stamp: stamp(&f[7..10])?,
             };
             if x.seq == 0 {
                 return Err("anchor: seq 0; journal records start at 1".into());
