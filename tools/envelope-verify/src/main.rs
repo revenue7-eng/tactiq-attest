@@ -2,7 +2,9 @@
 //! the verifier's machine, offline.
 //!
 //!   check STEM   check `STEM.msg`, `STEM.attest`, `STEM.sig` and, if present,
-//!                the evidence bundle `STEM.tag`
+//!                the evidence bundle `STEM.bundle`. A missing `.bundle` is
+//!                the empty bundle. `STEM.tag` is the agent's text label of the
+//!                envelope, not evidence, and is not read.
 //!
 //! What `check` is given, and where it should come from:
 //!
@@ -20,6 +22,13 @@
 //!                    from this device. An envelope whose signed counter is not
 //!                    above it is refused as Stale. The tool keeps nothing: the
 //!                    number is yours to keep between runs.
+//!   --nonce HEX      optional: the challenge you gave the device
+//!                    (`tactiq-agent attest --nonce HEX`, 32..128 hex digits).
+//!                    The envelope must carry exactly this nonce in its bundle;
+//!                    the bundle is bound to the signed `evidence_hash`, and the
+//!                    quote to the message, so the TPM signed after you chose
+//!                    it. Without the option, an envelope that carries a nonce
+//!                    is refused: it answers a challenge you did not name.
 //!
 //! The check is `attest_appraise::authenticate_envelope` and
 //! `attest_appraise::appraise`, stateless. It answers: was this envelope
@@ -38,13 +47,17 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use attest_appraise::{appraise, authenticate_envelope, AkKey, Binding, PcrSelection, ReferenceSet, TrustEntry};
-use attest_envelope::{encode_pcr_selection, DEVICE_ID_LEN};
+use attest_envelope::{encode_pcr_selection, parse_bundle, DEVICE_ID_LEN, TAG_VERIFIER_NONCE};
 use sha2::{Digest, Sha256};
 
 const SHA256: u16 = 0x000B;
 
-const USAGE: &str =
-    "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N]";
+const USAGE: &str = "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N] [--nonce HEX]";
+
+/// Accepted length of a verifier nonce in bytes, inclusive: the bounds of
+/// `attest_stop::NONCE_MIN` and `NONCE_MAX`, which the agent applies too.
+const NONCE_MIN: usize = 16;
+const NONCE_MAX: usize = 64;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -69,11 +82,12 @@ struct Opts<'a> {
     pcr_ref: &'a str,
     slot: Option<&'a str>,
     highest: Option<u64>,
+    nonce: Option<Vec<u8>>,
 }
 
 fn opts(a: &[String]) -> Result<Opts<'_>, String> {
     let stem = a.first().filter(|s| !s.starts_with("--")).ok_or(USAGE)?;
-    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest) = (None, None, None, None, None);
+    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest, mut nonce) = (None, None, None, None, None, None);
     let mut i = 1;
     while i < a.len() {
         let val = a.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", a[i]))?;
@@ -84,6 +98,13 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
             "--slot" => slot = Some(val),
             "--highest-accepted" => {
                 highest = Some(val.parse::<u64>().map_err(|_| format!("--highest-accepted {val:?}: not a counter"))?)
+            }
+            "--nonce" => {
+                let n = unhex(val).map_err(|e| format!("--nonce: {e}"))?;
+                if n.len() < NONCE_MIN || n.len() > NONCE_MAX {
+                    return Err(format!("--nonce: {} bytes, must be {NONCE_MIN}..={NONCE_MAX}", n.len()));
+                }
+                nonce = Some(n)
             }
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
@@ -96,6 +117,7 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
         pcr_ref: pcr_ref.ok_or("--pcr-ref is required")?,
         slot,
         highest,
+        nonce,
     })
 }
 
@@ -108,8 +130,8 @@ fn check(a: &[String]) -> Result<u8, String> {
     let msg = read(&format!("{}.msg", o.stem))?;
     let attest = read(&format!("{}.attest", o.stem))?;
     let sig = read(&format!("{}.sig", o.stem))?;
-    let tag_path = format!("{}.tag", o.stem);
-    let bundle = if Path::new(&tag_path).exists() { read(&tag_path)? } else { Vec::new() };
+    let bundle_path = format!("{}.bundle", o.stem);
+    let bundle = if Path::new(&bundle_path).exists() { read(&bundle_path)? } else { Vec::new() };
 
     let ak = AkKey::from_tpm2b_public(&read(o.ak)?).map_err(|e| format!("{}: {e}", o.ak))?;
     let ref_text = fs::read_to_string(o.pcr_ref).map_err(|e| format!("read {}: {e}", o.pcr_ref))?;
@@ -136,6 +158,16 @@ fn check(a: &[String]) -> Result<u8, String> {
         _ => "not a TPM quote",
     };
     println!("signed      {binding}; bundle bound to the signed evidence_hash");
+    // The bundle is authenticated now (gate 1, step 8), so what it says about
+    // the challenge is the device's signed statement, not the file's.
+    match challenge(auth.evidence(), o.nonce.as_deref()) {
+        Ok(line) => println!("challenge   {line}"),
+        Err(e) => {
+            println!("refused at  challenge: {e}");
+            println!("VERDICT     REJECT NonceMismatch");
+            return Ok(1);
+        }
+    }
     match o.highest {
         None => println!("counter     {} (as signed; not compared: no --highest-accepted given)", auth.counter()),
         Some(h) if auth.counter() <= h => {
@@ -149,9 +181,10 @@ fn check(a: &[String]) -> Result<u8, String> {
     let refs = ReferenceSet::new(PcrSelection::from_canonical(&selection), vec![composite]);
     let v = appraise(&auth, &refs);
     println!("build       PCR {pcrs} against {}{ref_note}", o.pcr_ref);
-    match o.highest {
-        None => println!("not shown   that this is the device's latest envelope: that needs the highest counter already accepted from it"),
-        Some(_) => println!("freshness   judged against the counter you gave; keeping it honestly between runs is up to you"),
+    match (o.highest, o.nonce.is_some()) {
+        (None, false) => println!("not shown   that this is the device's latest envelope: that needs the highest counter already accepted from it, or a nonce"),
+        (None, true) => println!("freshness   the TPM signed after you chose the nonce; using each nonce once is up to you"),
+        (Some(_), _) => println!("freshness   judged against the counter you gave; keeping it honestly between runs is up to you"),
     }
     if v.is_accept() {
         println!("VERDICT     ACCEPT");
@@ -159,6 +192,27 @@ fn check(a: &[String]) -> Result<u8, String> {
     } else {
         println!("VERDICT     REJECT {:?}", v.reason);
         Ok(1)
+    }
+}
+
+/// The verifier nonce sections of an authenticated bundle against the one the
+/// checker gave. Same rule as the stop receipt: at most one in the bundle,
+/// present and equal when a nonce was given, absent when not.
+fn challenge(bundle: &[u8], want: Option<&[u8]>) -> Result<String, String> {
+    let sections = parse_bundle(bundle).map_err(|e| format!("bundle: {e}"))?;
+    let got: Vec<&[u8]> = sections.iter().filter(|s| s.tag == TAG_VERIFIER_NONCE).map(|s| s.body).collect();
+    if got.len() > 1 {
+        return Err(format!("the bundle carries {} nonces; one challenge has one answer", got.len()));
+    }
+    match (want, got.first()) {
+        (Some(w), Some(g)) if *g == w => Ok(format!("bound to the nonce you gave ({} bytes)", w.len())),
+        (Some(_), Some(g)) => Err(format!("the envelope answers another challenge ({})", hex(g))),
+        (Some(_), None) => Err("the envelope carries no nonce; it is not an answer to this challenge".into()),
+        (None, Some(g)) => Err(format!(
+            "the envelope carries a nonce ({}), but none was given to check it against; give --nonce",
+            hex(g)
+        )),
+        (None, None) => Ok("none (no --nonce given, none in the bundle)".into()),
     }
 }
 
@@ -266,6 +320,21 @@ mod tests {
         let (_, a, _, _) = reference(&d, Some("A")).unwrap();
         let (_, b, _, _) = reference(&d, Some("B")).unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn the_challenge_rule_is_the_stop_receipts() {
+        use attest_envelope::build_bundle;
+        let (n1, n2) = ([1u8; 32], [2u8; 32]);
+        let one = build_bundle(&[(TAG_VERIFIER_NONCE, &n1)]).unwrap();
+        let two = build_bundle(&[(TAG_VERIFIER_NONCE, &n1), (TAG_VERIFIER_NONCE, &n2)]).unwrap();
+        assert!(challenge(&one, Some(&n1)).is_ok());
+        assert!(challenge(&one, Some(&n2)).unwrap_err().contains("another challenge"));
+        assert!(challenge(&[], Some(&n1)).unwrap_err().contains("no nonce"));
+        assert!(challenge(&one, None).unwrap_err().contains("give --nonce"));
+        assert!(challenge(&[], None).is_ok());
+        assert!(challenge(&two, Some(&n1)).unwrap_err().contains("2 nonces"));
+        assert!(challenge(&[0, 5, 0], Some(&n1)).is_err(), "a garbled bundle is refused");
     }
 
     #[test]

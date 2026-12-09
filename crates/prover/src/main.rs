@@ -14,7 +14,8 @@
 //!
 //! Commands
 //!   provision   first boot: create AK under the EK, define counter, assign identity
-//!   attest      one cycle: take an epoch, measure, build envelope, quote
+//!   attest      one cycle: take an epoch, measure, build envelope, quote;
+//!               `attest --nonce HEX` binds the envelope to a verifier's challenge
 //!
 //! Envelope v2 (DDR-004): `<stem>.msg` is the 93-byte message above,
 //! `<stem>.attest` the `TPMS_ATTEST` of a TPM quote whose qualifying data is
@@ -38,7 +39,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use attest_envelope::{build_canonical, encode_pcr_selection, MSG_LEN};
+use attest_envelope::{
+    build_bundle, build_canonical, encode_pcr_selection, MSG_LEN, TAG_VERIFIER_NONCE,
+};
 use state::{Paths, Provisioning};
 
 /// The PCR selection the prover attests, as a tpm2-tools selection string.
@@ -73,6 +76,44 @@ const DEFAULT_AUDIT_KEEP: usize = 2880;
 /// earlier per-cycle scheme issued (those stayed far below 2^24).
 const SEQ_BITS: u32 = 24;
 const SEQ_LIMIT: u64 = 1 << SEQ_BITS;
+
+/// Accepted length of a verifier nonce in bytes, inclusive. The same bounds as
+/// `attest_stop::NONCE_MIN` and `NONCE_MAX`, so one challenge fits both the
+/// agent and the stop service; repeated here because the agent depends on the
+/// envelope crate alone. Shorter is guessable, longer buys nothing.
+const NONCE_MIN: usize = 16;
+const NONCE_MAX: usize = 64;
+
+/// Decode a verifier nonce given as hex on the command line.
+fn parse_nonce_hex(s: &str) -> Result<Vec<u8>, String> {
+    if !s.is_ascii() || s.len() % 2 != 0 {
+        return Err("nonce: must be an even number of hex digits".into());
+    }
+    let b = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "nonce: not hex".to_string()))
+        .collect::<Result<Vec<u8>, String>>()?;
+    if b.len() < NONCE_MIN || b.len() > NONCE_MAX {
+        return Err(format!(
+            "nonce: {} bytes, must be {NONCE_MIN}..={NONCE_MAX} ({}..={} hex digits)",
+            b.len(),
+            NONCE_MIN * 2,
+            NONCE_MAX * 2
+        ));
+    }
+    Ok(b)
+}
+
+/// The evidence bundle of one envelope: empty, or one verifier nonce section.
+/// `build_canonical` hashes it into `evidence_hash`, and the quote's qualifying
+/// data is SHA-256 of the message, so the TPM signature commits to the nonce
+/// without a new field in the message.
+fn evidence_bundle(nonce: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    match nonce {
+        None => Ok(Vec::new()),
+        Some(n) => build_bundle(&[(TAG_VERIFIER_NONCE, n)]),
+    }
+}
 
 /// The envelope counter for `seq` within `epoch`.
 fn compose_counter(epoch: u64, seq: u64) -> Result<u64, String> {
@@ -119,15 +160,16 @@ impl CounterAlloc {
 
 /// Stems of envelope files to remove so that at most `keep` remain.
 ///
-/// Only names of the form `<digits>.msg|.attest|.sig|.tag` count; anything
-/// else in the directory is left alone. Order is numeric, not lexical, so a
-/// stem that outgrows 12 digits still sorts after the shorter ones.
+/// Only names of the form `<digits>.msg|.attest|.sig|.tag|.bundle` count;
+/// anything else in the directory is left alone. Order is numeric, not
+/// lexical, so a stem that outgrows 12 digits still sorts after the shorter
+/// ones.
 fn stems_to_prune(names: &[String], keep: usize) -> Vec<String> {
     let mut stems: Vec<(u64, String)> = names
         .iter()
         .filter_map(|n| {
             let (stem, ext) = n.rsplit_once('.')?;
-            if !matches!(ext, "msg" | "attest" | "sig" | "tag") {
+            if !matches!(ext, "msg" | "attest" | "sig" | "tag" | "bundle") {
                 return None;
             }
             if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
@@ -153,7 +195,7 @@ fn prune_audit(out: &Path, keep: usize) -> Result<usize, String> {
         .collect();
     let stems = stems_to_prune(&names, keep);
     for stem in &stems {
-        for ext in ["msg", "attest", "sig", "tag"] {
+        for ext in ["msg", "attest", "sig", "tag", "bundle"] {
             let p = out.join(format!("{stem}.{ext}"));
             match fs::remove_file(&p) {
                 Ok(()) => {}
@@ -193,7 +235,25 @@ fn main() {
             cmd_provision(&paths, &work, &id)
         }
         "attest" => {
-            cmd_attest(&paths, &work, &out_dir, &pcr_spec, &mut CounterAlloc::new()).map(|_| ())
+            let nonce = match (args.get(2).map(String::as_str), args.get(3)) {
+                (None, _) => Ok(None),
+                (Some("--nonce"), Some(h)) if args.len() == 4 => parse_nonce_hex(h).map(Some),
+                _ => {
+                    eprintln!("usage: tactiq-agent attest [--nonce HEX]");
+                    std::process::exit(2);
+                }
+            };
+            nonce.and_then(|n| {
+                cmd_attest(
+                    &paths,
+                    &work,
+                    &out_dir,
+                    &pcr_spec,
+                    &mut CounterAlloc::new(),
+                    n.as_deref(),
+                )
+                .map(|_| ())
+            })
         }
         "run" => {
             let secs: u64 = env_or("TACTIQ_INTERVAL_SECS", &DEFAULT_INTERVAL_SECS.to_string())
@@ -204,7 +264,14 @@ fn main() {
                 .ok()
                 .filter(|k| *k > 0)
                 .unwrap_or(DEFAULT_AUDIT_KEEP);
-            cmd_run(&paths, &work, &out_dir, &pcr_spec, Duration::from_secs(secs), keep)
+            cmd_run(
+                &paths,
+                &work,
+                &out_dir,
+                &pcr_spec,
+                Duration::from_secs(secs),
+                keep,
+            )
         }
         "status" => cmd_status(&paths),
         "close-owner" => cmd_close_owner(&paths, &work),
@@ -213,7 +280,8 @@ fn main() {
                 "tactiq-agent <command>\n\
                  \n\
                    provision <device-id>   first boot: key, counter, identity\n\
-                   attest                  emit one signed envelope\n\
+                   attest [--nonce HEX]    emit one signed envelope, bound to the\n\
+                                           verifier's nonce when given (32..128 hex)\n\
                    run                     attest on an interval (systemd)\n\
                    status                  report provisioning state\n\
                    close-owner             persist the SRK, then set the owner and lockout\n\
@@ -459,6 +527,7 @@ fn cmd_attest(
     out_dir: &str,
     pcr_spec: &str,
     alloc: &mut CounterAlloc,
+    nonce: Option<&[u8]>,
 ) -> Result<u64, String> {
     ensure_dir(work)?;
     let out = PathBuf::from(out_dir);
@@ -472,7 +541,9 @@ fn cmd_attest(
 
     let id = match state::inspect(paths) {
         Provisioning::Complete => state::read_id(paths)?,
-        Provisioning::Absent => return Err("not provisioned; run `tactiq-agent provision <id>`".into()),
+        Provisioning::Absent => {
+            return Err("not provisioned; run `tactiq-agent provision <id>`".into())
+        }
         Provisioning::Partial { have_id, have_key } => {
             return Err(format!(
                 "partial provisioning state (device_id: {have_id}, pubkey: {have_key})"
@@ -484,6 +555,8 @@ fn cmd_attest(
     // and do it before touching the NV counter so a malformed spec cannot burn
     // a counter value on every attempt.
     let (alg_id, bitmap) = tpm::parse_pcr_spec(pcr_spec)?;
+    // Same for the bundle: a nonce the bundle cannot carry spends no counter.
+    let bundle = evidence_bundle(nonce)?;
 
     // The AK must be the provisioned one before a counter value is spent on it.
     tpm::verify_ak(&paths.pubkey(), work)?;
@@ -497,7 +570,7 @@ fn cmd_attest(
     let pcr_state = tpm::pcr_read(pcr_spec, work)?;
     let selection = encode_pcr_selection(alg_id, bitmap);
 
-    let msg = build_canonical(&id, counter, &selection, &pcr_state, &[]);
+    let msg = build_canonical(&id, counter, &selection, &pcr_state, &bundle);
     if msg.len() != MSG_LEN {
         return Err(format!("built {} bytes, expected {MSG_LEN}", msg.len()));
     }
@@ -506,12 +579,26 @@ fn cmd_attest(
     // The tag file is what `custinel-verify` reads to decide the expected
     // disposition; a real emission always expects Accept.
     let tag = format!("{id} counter={counter}\n");
-    publish_envelope(&out, &stem, &msg, tag.as_bytes(), |attest, sig| {
-        tpm::quote(&msg, pcr_spec, attest, sig)
-    })?;
+    // The bundle goes beside the envelope only when it is not empty: the
+    // verifier reads a missing `.bundle` as the empty bundle, which is what an
+    // envelope without a nonce signs.
+    let bundle_file = (!bundle.is_empty()).then_some(bundle.as_slice());
+    publish_envelope(
+        &out,
+        &stem,
+        &msg,
+        bundle_file,
+        tag.as_bytes(),
+        |attest, sig| tpm::quote(&msg, pcr_spec, attest, sig),
+    )?;
 
     println!(
-        "attested {id} counter={counter} -> {}",
+        "attested {id} counter={counter}{} -> {}",
+        if nonce.is_some() {
+            ", bound to the given nonce"
+        } else {
+            ""
+        },
         out.join(format!("{stem}.msg")).display()
     );
     Ok(counter)
@@ -569,18 +656,24 @@ fn remove_partials(out: &Path) -> Result<usize, String> {
 /// Write one envelope so that a power cut leaves either the whole envelope or
 /// no file under the envelope's names.
 ///
-/// Every file is written under a `.part` name and fsynced; then `.msg`,
-/// `.attest` and `.sig` are renamed into place, the directory is fsynced, and
-/// `.tag` is renamed last and the directory fsynced again. A file under an
-/// envelope name is therefore always complete, and an envelope with its `.tag`
-/// has all four. A cut between the renames leaves a complete envelope without
+/// Every file is written under a `.part` name and fsynced; then `.bundle`
+/// (when there is one), `.msg`, `.attest` and `.sig` are renamed into place,
+/// the directory is fsynced, and `.tag` is renamed last and the directory
+/// fsynced again. A file under an envelope name is therefore always complete,
+/// and an envelope with its `.tag` has all the others. A cut between the renames leaves a complete envelope without
 /// its tag; a cut before them leaves only `.part` files, removed on the next
 /// cycle. `quote` writes the attestation and the signature to the two paths it
 /// is given.
+///
+/// `.bundle` is renamed before `.msg`: a verifier that finds the message finds
+/// the bundle it signs. Without it the verifier would read the empty bundle
+/// and refuse the envelope at the evidence binding, a refusal and not a wrong
+/// acceptance, but a needless one.
 fn publish_envelope<F>(
     out: &Path,
     stem: &str,
     msg: &[u8],
+    bundle: Option<&[u8]>,
     tag: &[u8],
     quote: F,
 ) -> Result<(), String>
@@ -590,11 +683,14 @@ where
     let part = |ext: &str| out.join(format!("{stem}.{ext}.{PART}"));
     let fin = |ext: &str| out.join(format!("{stem}.{ext}"));
     let cleanup = || {
-        for ext in ["msg", "attest", "sig", "tag"] {
+        for ext in ["msg", "attest", "sig", "tag", "bundle"] {
             let _ = fs::remove_file(part(ext));
         }
     };
     let staged = (|| {
+        if let Some(b) = bundle {
+            write_synced(&part("bundle"), b)?;
+        }
         write_synced(&part("msg"), msg)?;
         quote(&part("attest"), &part("sig"))?;
         sync_file(&part("attest"))?;
@@ -605,7 +701,12 @@ where
         cleanup();
         return Err(e);
     }
-    for ext in ["msg", "attest", "sig"] {
+    let exts: &[&str] = if bundle.is_some() {
+        &["bundle", "msg", "attest", "sig"]
+    } else {
+        &["msg", "attest", "sig"]
+    };
+    for &ext in exts {
         fs::rename(part(ext), fin(ext))
             .map_err(|e| format!("rename {}: {e}", fin(ext).display()))?;
     }
@@ -736,7 +837,7 @@ fn cmd_run(
     sd_notify("READY=1");
     loop {
         let started = Instant::now();
-        match cmd_attest(paths, work, out_dir, pcr_spec, &mut alloc)
+        match cmd_attest(paths, work, out_dir, pcr_spec, &mut alloc, None)
             .and_then(|_| prune_audit(&out, keep))
         {
             Ok(_) => sd_notify("WATCHDOG=1"),
@@ -777,9 +878,86 @@ mod tests {
     }
 
     #[test]
+    fn nonce_hex_is_bounded_and_decoded() {
+        assert_eq!(parse_nonce_hex(&"ab".repeat(16)).unwrap(), vec![0xab; 16]);
+        assert!(parse_nonce_hex(&"ab".repeat(64)).is_ok());
+        assert!(
+            parse_nonce_hex(&"ab".repeat(15)).is_err(),
+            "15 bytes is guessable"
+        );
+        assert!(parse_nonce_hex(&"ab".repeat(65)).is_err());
+        assert!(parse_nonce_hex(&"a".repeat(33)).is_err(), "odd length");
+        assert!(parse_nonce_hex(&"zz".repeat(16)).is_err());
+        assert!(
+            parse_nonce_hex(&"\u{e9}".repeat(32)).is_err(),
+            "non-ASCII must not panic"
+        );
+    }
+
+    #[test]
+    fn the_nonce_reaches_the_signed_message_through_the_bundle() {
+        let n = [7u8; 32];
+        let b = evidence_bundle(Some(&n)).unwrap();
+        let s = attest_envelope::parse_bundle(&b).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].tag, s[0].body), (TAG_VERIFIER_NONCE, &n[..]));
+        assert!(evidence_bundle(None).unwrap().is_empty());
+        let sel = encode_pcr_selection(0x000B, [0xff, 0x03, 0x00]);
+        let with = build_canonical("dev", 1, &sel, b"pcrs", &b);
+        let without = build_canonical("dev", 1, &sel, b"pcrs", &[]);
+        let other = build_canonical(
+            "dev",
+            1,
+            &sel,
+            b"pcrs",
+            &evidence_bundle(Some(&[8u8; 32])).unwrap(),
+        );
+        assert_eq!(with.len(), MSG_LEN);
+        assert_ne!(with, without, "the message changes with the nonce");
+        assert_ne!(with, other, "and with which nonce");
+        assert_eq!(
+            with[..MSG_LEN - 32],
+            without[..MSG_LEN - 32],
+            "only evidence_hash moves"
+        );
+    }
+
+    #[test]
+    fn publish_with_a_bundle_writes_five_and_the_pruner_takes_all() {
+        let d = tmpdir("publish-bundle");
+        publish_envelope(
+            &d,
+            "000000000011",
+            b"msg",
+            Some(b"bundle"),
+            b"tag\n",
+            |a, s| {
+                fs::write(a, b"attest").unwrap();
+                fs::write(s, b"sig").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            listing(&d),
+            vec![
+                "000000000011.attest",
+                "000000000011.bundle",
+                "000000000011.msg",
+                "000000000011.sig",
+                "000000000011.tag"
+            ]
+        );
+        assert_eq!(fs::read(d.join("000000000011.bundle")).unwrap(), b"bundle");
+        assert_eq!(prune_audit(&d, 0).unwrap(), 1);
+        assert!(listing(&d).is_empty(), "{:?}", listing(&d));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn publish_writes_all_four_and_no_part_files() {
         let d = tmpdir("publish-ok");
-        publish_envelope(&d, "000000000007", b"msg", b"tag\n", |a, s| {
+        publish_envelope(&d, "000000000007", b"msg", None, b"tag\n", |a, s| {
             fs::write(a, b"attest").unwrap();
             fs::write(s, b"sig").unwrap();
             Ok(())
@@ -802,10 +980,17 @@ mod tests {
     #[test]
     fn failed_quote_leaves_no_file_of_the_envelope() {
         let d = tmpdir("publish-fail");
-        let r = publish_envelope(&d, "000000000008", b"msg", b"tag\n", |a, _s| {
-            fs::write(a, b"half").unwrap();
-            Err("tpm2_quote failed".into())
-        });
+        let r = publish_envelope(
+            &d,
+            "000000000008",
+            b"msg",
+            Some(b"bundle"),
+            b"tag\n",
+            |a, _s| {
+                fs::write(a, b"half").unwrap();
+                Err("tpm2_quote failed".into())
+            },
+        );
         assert!(r.is_err());
         assert!(listing(&d).is_empty(), "{:?}", listing(&d));
         fs::remove_dir_all(&d).unwrap();

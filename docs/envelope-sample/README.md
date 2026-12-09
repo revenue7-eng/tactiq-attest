@@ -22,7 +22,7 @@ verifier outside the station. The files here are those envelopes, as received.
 | `tampered/137690611729.*` | The first envelope with one byte of `.attest` flipped. It must be refused. |
 | `SHA256SUMS` | Sums of every file above. |
 
-No envelope carries an evidence bundle (`.tag`); the signed evidence hash is
+No envelope carries an evidence bundle (`.bundle`); the signed evidence hash is
 the hash of an empty bundle, and the check verifies that.
 
 ## Check them
