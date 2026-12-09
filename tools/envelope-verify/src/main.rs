@@ -29,6 +29,14 @@
 //!                    quote to the message, so the TPM signed after you chose
 //!                    it. Without the option, an envelope that carries a nonce
 //!                    is refused: it answers a challenge you did not name.
+//!   --ima-log FILE   optional: the device's IMA list in binary form
+//!                    (`/sys/kernel/security/ima/binary_runtime_measurements`
+//!                    or its `_sha256` twin), copied after the envelope was
+//!                    made. The envelope must then quote PCR 10 besides the
+//!                    PCRs of the reference, and the reference must not list
+//!                    PCR 10. The check finds the prefix of the list whose
+//!                    replay, with the reference's other PCRs, gives the quoted
+//!                    digest; entries after it were measured after the quote.
 //!
 //! The check is `attest_appraise::authenticate_envelope` and
 //! `attest_appraise::appraise`, stateless. It answers: was this envelope
@@ -42,6 +50,8 @@
 //!
 //! Exit status: 0 accepted, 1 refused.
 
+mod ima;
+
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -52,7 +62,7 @@ use sha2::{Digest, Sha256};
 
 const SHA256: u16 = 0x000B;
 
-const USAGE: &str = "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N] [--nonce HEX]";
+const USAGE: &str = "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N] [--nonce HEX] [--ima-log FILE]";
 
 /// Accepted length of a verifier nonce in bytes, inclusive: the bounds of
 /// `attest_stop::NONCE_MIN` and `NONCE_MAX`, which the agent applies too.
@@ -83,11 +93,13 @@ struct Opts<'a> {
     slot: Option<&'a str>,
     highest: Option<u64>,
     nonce: Option<Vec<u8>>,
+    ima_log: Option<&'a str>,
 }
 
 fn opts(a: &[String]) -> Result<Opts<'_>, String> {
     let stem = a.first().filter(|s| !s.starts_with("--")).ok_or(USAGE)?;
-    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest, mut nonce) = (None, None, None, None, None, None);
+    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest, mut nonce, mut ima_log) =
+        (None, None, None, None, None, None, None);
     let mut i = 1;
     while i < a.len() {
         let val = a.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", a[i]))?;
@@ -106,6 +118,7 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
                 }
                 nonce = Some(n)
             }
+            "--ima-log" => ima_log = Some(val),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
         i += 2;
@@ -118,6 +131,7 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
         slot,
         highest,
         nonce,
+        ima_log,
     })
 }
 
@@ -135,7 +149,35 @@ fn check(a: &[String]) -> Result<u8, String> {
 
     let ak = AkKey::from_tpm2b_public(&read(o.ak)?).map_err(|e| format!("{}: {e}", o.ak))?;
     let ref_text = fs::read_to_string(o.pcr_ref).map_err(|e| format!("read {}: {e}", o.pcr_ref))?;
-    let (selection, composite, pcrs, ref_note) = reference(&ref_text, o.slot)?;
+    let (ref_pcrs, ref_note) = reference_pcrs(&ref_text, o.slot)?;
+    let (selection, composites, pcrs, ima_state) = match o.ima_log {
+        None => {
+            let (sel, c, list) = composite(&ref_pcrs, None);
+            (sel, vec![c], list, None)
+        }
+        Some(path) => {
+            if ref_pcrs.iter().any(|(i, _)| *i == ima::IMA_PCR) {
+                return Err(format!(
+                    "{}: the reference lists PCR {}; with --ima-log that PCR comes from the list",
+                    o.pcr_ref,
+                    ima::IMA_PCR
+                ));
+            }
+            let (entries, dlen) = ima::parse(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
+            let prefixes = ima::replay(&entries);
+            let mut sel = [0u8; 5];
+            let mut list = String::new();
+            let cs = prefixes
+                .iter()
+                .map(|p| {
+                    let (s, c, l) = composite(&ref_pcrs, Some(p));
+                    (sel, list) = (s, l);
+                    c
+                })
+                .collect();
+            (sel, cs, list, Some((path, entries, dlen)))
+        }
+    };
     let want = device_id(o.device)?;
 
     println!("envelope    {} (.msg {} bytes, .attest {}, .sig {}, bundle {})", o.stem, msg.len(), attest.len(), sig.len(), bundle.len());
@@ -178,9 +220,42 @@ fn check(a: &[String]) -> Result<u8, String> {
         Some(h) => println!("counter     {} is above the highest you accepted, {h}", auth.counter()),
     }
 
-    let refs = ReferenceSet::new(PcrSelection::from_canonical(&selection), vec![composite]);
+    if let Some((path, entries, dlen)) = &ima_state {
+        let form = if *dlen == 20 { "SHA-1" } else { "SHA-256" };
+        println!("ima list    {path}: {} entries, {form} digests, each checked against its data", entries.len());
+        match composites.iter().position(|c| c == auth.pcr_hash()) {
+            Some(k) => {
+                let at = |i: usize| {
+                    let e: &ima::Entry = &entries[i];
+                    let what = e.path.clone().unwrap_or_else(|| format!("({})", e.name));
+                    if e.violation { format!("{what} [violation]") } else { what }
+                };
+                println!(
+                    "ima quoted  PCR {} is the list replayed through entry {k} of {}; {} later entries were measured after the quote",
+                    ima::IMA_PCR,
+                    entries.len(),
+                    entries.len() - k
+                );
+                if k > 0 {
+                    println!("ima first   {}", at(0));
+                    println!("ima last    {} (entry {k}, the last one the quote covers)", at(k - 1));
+                }
+                let v = entries[..k].iter().filter(|e| e.violation).count();
+                if v > 0 {
+                    println!("ima note    {v} violation entries within the quoted part: a file was measured while open for writing, or the list overflowed");
+                }
+            }
+            None => println!(
+                "ima quoted  no prefix of the list, with the reference's PCR {}, gives the quoted digest: \
+                 either those PCRs are not the reference's or the list is not this boot's"
+                , pcrs.split(", ").filter(|x| *x != ima::IMA_PCR.to_string()).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+    let refs = ReferenceSet::new(PcrSelection::from_canonical(&selection), composites);
     let v = appraise(&auth, &refs);
-    println!("build       PCR {pcrs} against {}{ref_note}", o.pcr_ref);
+    let ima_note = if ima_state.is_some() { format!(", PCR {} from the IMA list", ima::IMA_PCR) } else { String::new() };
+    println!("build       PCR {pcrs} against {}{ref_note}{ima_note}", o.pcr_ref);
     match (o.highest, o.nonce.is_some()) {
         (None, false) => println!("not shown   that this is the device's latest envelope: that needs the highest counter already accepted from it, or a nonce"),
         (None, true) => println!("freshness   the TPM signed after you chose the nonce; using each nonce once is up to you"),
@@ -219,7 +294,35 @@ fn challenge(bundle: &[u8], want: Option<&[u8]>) -> Result<String, String> {
 /// The selection and composite a device booted into the referenced build
 /// quotes: every PCR the reference lists, in index order, SHA-256 over their
 /// values.
+#[cfg(test)]
 fn reference(text: &str, slot: Option<&str>) -> Result<([u8; 5], [u8; 32], String, String), String> {
+    let (pcrs, note) = reference_pcrs(text, slot)?;
+    let (sel, c, list) = composite(&pcrs, None);
+    Ok((sel, c, list, note))
+}
+
+/// Selection, composite and printable PCR list of the reference's PCRs, with
+/// PCR 10 set to `pcr10` when given. Composite: SHA-256 over the values in
+/// index order, as the TPM computes `pcrDigest`.
+fn composite(pcrs: &[(u32, [u8; 32])], pcr10: Option<&[u8; 32]>) -> ([u8; 5], [u8; 32], String) {
+    let mut all: Vec<(u32, [u8; 32])> = pcrs.to_vec();
+    if let Some(v) = pcr10 {
+        all.push((ima::IMA_PCR, *v));
+    }
+    all.sort_unstable_by_key(|(i, _)| *i);
+    let mut bitmap = [0u8; 3];
+    let mut h = Sha256::new();
+    for (i, v) in &all {
+        bitmap[(*i / 8) as usize] |= 1 << (*i % 8);
+        h.update(v);
+    }
+    let list = all.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>().join(", ");
+    (encode_pcr_selection(SHA256, bitmap), h.finalize().into(), list)
+}
+
+/// The PCR values a reference lists for this slot, in index order, and a note
+/// on the slot for the output.
+fn reference_pcrs(text: &str, slot: Option<&str>) -> Result<(Vec<(u32, [u8; 32])>, String), String> {
     let doc: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("pcr reference: {e}"))?;
     let format = doc["format"].as_str().unwrap_or("");
     if format != "tactiq-pcr-reference/1" && format != "tactiq-pcr-reference/2" {
@@ -241,11 +344,9 @@ fn reference(text: &str, slot: Option<&str>) -> Result<([u8; 5], [u8; 32], Strin
     if idx.is_empty() {
         return Err("pcr reference: no PCRs".into());
     }
-    let mut bitmap = [0u8; 3];
-    let mut h = Sha256::new();
+    let mut out = Vec::new();
     let mut per_slot = false;
     for &i in &idx {
-        bitmap[(i / 8) as usize] |= 1 << (i % 8);
         let v = &map[&i.to_string()];
         let hexval = match (v, slot) {
             (serde_json::Value::String(s), _) => s.as_str(),
@@ -257,18 +358,16 @@ fn reference(text: &str, slot: Option<&str>) -> Result<([u8; 5], [u8; 32], Strin
             _ => return Err(format!("pcr reference: PCR {i} is not a value")),
         };
         let b = unhex(hexval).map_err(|e| format!("pcr reference: PCR {i}: {e}"))?;
-        if b.len() != 32 {
-            return Err(format!("pcr reference: PCR {i} is {} bytes, want 32", b.len()));
-        }
-        h.update(&b);
+        let b: [u8; 32] =
+            b.as_slice().try_into().map_err(|_| format!("pcr reference: PCR {i} is {} bytes, want 32", b.len()))?;
+        out.push((i, b));
     }
-    let list = idx.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
     let note = match (per_slot, slot) {
         (true, Some(s)) => format!(", slot {s}"),
         (false, Some(s)) => format!(" (same for every slot; --slot {s} not needed)"),
         _ => String::new(),
     };
-    Ok((encode_pcr_selection(SHA256, bitmap), h.finalize().into(), list, note))
+    Ok((out, note))
 }
 
 fn device_id(s: &str) -> Result<[u8; DEVICE_ID_LEN], String> {

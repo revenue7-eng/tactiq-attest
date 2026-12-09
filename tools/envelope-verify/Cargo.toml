@@ -22,3 +22,6 @@ attest-appraise = { path = "../../crates/attest-appraise" }
 attest-envelope = { path = "../../crates/attest-envelope" }
 serde_json = "1"
 sha2 = "0.10"
+# The IMA list in its SHA-1 form carries SHA-1 template digests; they are
+# checked against the data, never extended into the SHA-256 bank.
+sha1 = "0.10"
