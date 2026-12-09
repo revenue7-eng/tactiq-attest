@@ -86,7 +86,9 @@ PY
 for x in $(head -n 5 "$tmp/extend.txt"); do tpm2_pcrextend "$x" || exit 2; done
 
 n=$(tpm2_getrandom --hex 32)
-TACTIQ_PCR_SPEC=sha256:0,1,2,3,4,5,6,7,8,9,10,11,12 "$agent" attest --nonce "$n" > /dev/null || { echo "attest failed"; exit 1; }
+# The agent reads the list from TACTIQ_IMA_LOG (on the device, the copy a
+# privileged timer refreshes) and keeps it beside the envelope.
+TACTIQ_IMA_LOG="$tmp/list-sha1.bin" TACTIQ_PCR_SPEC=sha256:0,1,2,3,4,5,6,7,8,9,10,11,12 "$agent" attest --nonce "$n" > /dev/null || { echo "attest failed"; exit 1; }
 s=$(newest)
 base=(--ak "$tmp/keys/ak.pub" --device "$dev" --pcr-ref "$tmp/ref.json" --nonce "$n")
 
@@ -94,6 +96,9 @@ echo "== a list copied after the quote"
 accept "SHA-1 form: PCR 10-12, 5 of 7" "PCR 10, 11, 12 are the list replayed through entry 5 of 7 (3 for PCR 10, 1 for PCR 11, 1 for PCR 12); 2 later" "$s" "${base[@]}" --ima-log "$tmp/list-sha1.bin"
 accept "SHA-256 form: the same"        "through entry 5 of 7" "$s" "${base[@]}" --ima-log "$tmp/list-sha256.bin"
 grep -q -F 'ima last    /data/tactiq/counter/epoch (PCR 12)' "$tmp/v.out" && ok "names the last quoted entry" || { bad "last quoted entry not named"; cat "$tmp/v.out"; }
+kept=$(ls "$tmp/out"/ima-r*.bin 2>/dev/null)
+[ -n "$kept" ] && cmp -s "$kept" "$tmp/list-sha1.bin" && ok "the agent kept the list as $(basename "$kept")" || bad "no list beside the envelope: $(ls "$tmp/out")"
+accept "checked against the agent's copy"   "through entry 5 of 7" "$s" "${base[@]}" --ima-log "$kept"
 
 echo "== a list that is not the quoted one"
 refuse "a PCR 11 read replaced, digests fixed" "no prefix of the list"  "$s" "${base[@]}" --ima-log "$tmp/list-edited.bin"

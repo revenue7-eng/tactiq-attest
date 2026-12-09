@@ -289,7 +289,7 @@ fn main() {
                  \n\
                  env: TACTIQ_KEYS_DIR TACTIQ_OUT_DIR TACTIQ_WORK_DIR\n\
                       TACTIQ_PCR_SPEC TACTIQ_INTERVAL_SECS TACTIQ_AUDIT_KEEP\n\
-                      TACTIQ_BOOT_LOG\n\
+                      TACTIQ_BOOT_LOG TACTIQ_IMA_LOG\n\
                    TACTIQ_OWNER_AUTH_FILE TACTIQ_AK_HANDLE TACTIQ_NV_INDEX\n\
                  close-owner: TACTIQ_NEW_OWNER_AUTH_FILE TACTIQ_NEW_LOCKOUT_AUTH_FILE\n\
                       (new values), TACTIQ_OWNER_AUTH_FILE TACTIQ_LOCKOUT_AUTH_FILE\n\
@@ -601,6 +601,18 @@ fn cmd_attest(
         },
         out.join(format!("{stem}.msg")).display()
     );
+
+    // Best effort, as for the boot log: a list not saved costs the verifier
+    // the PCRs it explains for this envelope, never the envelope itself.
+    let ima = PathBuf::from(env_or("TACTIQ_IMA_LOG", DEFAULT_IMA_LOG));
+    match fs::read(out.join(format!("{stem}.attest")))
+        .map_err(|e| format!("read back {stem}.attest: {e}"))
+        .and_then(|a| save_ima_log(&out, &ima, &a))
+    {
+        Ok(Some(p)) => eprintln!("tactiq-agent: IMA list saved as {}", p.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("tactiq-agent: IMA list not saved: {e}"),
+    }
     Ok(counter)
 }
 
@@ -784,6 +796,110 @@ fn save_boot_log(out: &Path, src: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(dst))
 }
 
+/// The kernel's IMA list, binary form. On a device the service is pointed at a
+/// copy a privileged timer refreshes (the securityfs file is 0440 root:root).
+const DEFAULT_IMA_LOG: &str = "/sys/kernel/security/ima/binary_runtime_measurements";
+/// A list larger than this is not one boot of a device.
+const IMA_LOG_MAX: u64 = 16 << 20;
+/// Lists kept in the audit directory, one per TPM reset.
+const IMA_LOGS_KEEP: usize = 8;
+
+/// The TPM reset count a quote carries, read from its `TPMS_ATTEST`.
+fn reset_count(attest: &[u8]) -> Result<u32, String> {
+    attest_envelope::tpm::Quote::parse(attest)
+        .map(|q| q.clock_info.reset_count)
+        .map_err(|e| format!("quote: {e}"))
+}
+
+/// Keep the IMA list beside the envelopes as `ima-r<resetCount>.bin`, the
+/// reset count taken from the quote just made.
+///
+/// Like the boot log, the list is not signed: replayed, it gives the PCR
+/// values the quotes of the same boot sign (10, and 11 and 12 where the
+/// policy measures data reads), and a list from elsewhere does not replay.
+/// Within one boot the list only grows, so the latest copy explains every
+/// envelope of that boot; the verifier finds the prefix a quote covers. The
+/// AK is in the endorsement hierarchy, so the reset count in the quote is the
+/// TPM's own, not obfuscated, and names the boot without reading anything
+/// from the kernel.
+///
+/// The file is replaced only by a longer list that starts with it. A list
+/// that does not (the TPM was cleared and the count started again) is
+/// refused rather than written over the evidence of the earlier boot.
+/// At most `IMA_LOGS_KEEP` lists stay, the lowest reset counts go first.
+fn save_ima_log(out: &Path, src: &Path, attest: &[u8]) -> Result<Option<PathBuf>, String> {
+    use std::io::Read;
+    for e in fs::read_dir(out).map_err(|e| format!("read_dir {}: {e}", out.display()))? {
+        let e = e.map_err(|e| format!("read_dir {}: {e}", out.display()))?;
+        if let Ok(n) = e.file_name().into_string() {
+            if n.starts_with("ima-r") && n.ends_with(&format!(".bin.{PART}")) {
+                let p = e.path();
+                fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+            }
+        }
+    }
+    let reset = reset_count(attest)?;
+    let f = match fs::File::open(src) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open {}: {e}", src.display())),
+    };
+    let mut data = Vec::new();
+    f.take(IMA_LOG_MAX + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("read {}: {e}", src.display()))?;
+    if data.len() as u64 > IMA_LOG_MAX {
+        return Err(format!("{} is larger than {IMA_LOG_MAX} bytes", src.display()));
+    }
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let name = format!("ima-r{reset:010}.bin");
+    let dst = out.join(&name);
+    match fs::read(&dst) {
+        Ok(old) if data.starts_with(&old) && data.len() == old.len() => return Ok(None),
+        Ok(old) if old.starts_with(&data) => return Ok(None),
+        Ok(old) if !data.starts_with(&old) => {
+            return Err(format!(
+                "{name} holds a list this one does not extend ({} and {} bytes); kept as it is",
+                old.len(),
+                data.len()
+            ))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", dst.display())),
+    }
+    let tmp = out.join(format!("{name}.{PART}"));
+    write_synced(&tmp, &data)?;
+    fs::rename(&tmp, &dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
+    state::sync_dir(out)?;
+    prune_ima_logs(out, IMA_LOGS_KEEP)?;
+    Ok(Some(dst))
+}
+
+/// Remove the lists of the lowest reset counts beyond `keep`.
+fn prune_ima_logs(out: &Path, keep: usize) -> Result<(), String> {
+    let mut v: Vec<(u32, PathBuf)> = fs::read_dir(out)
+        .map_err(|e| format!("read_dir {}: {e}", out.display()))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            let r = n.strip_prefix("ima-r")?.strip_suffix(".bin")?;
+            if r.len() != 10 || !r.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((r.parse().ok()?, e.path()))
+        })
+        .collect();
+    v.sort();
+    let excess = v.len().saturating_sub(keep);
+    for (_, p) in v.into_iter().take(excess) {
+        fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
 /// Notify systemd. Written by hand rather than pulling a crate in: it is one
 /// datagram, and the agent is TCB code where every dependency is a liability.
 ///
@@ -875,6 +991,66 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// A `TPMS_ATTEST` of type quote with the given reset count, laid out as
+    /// the TPM writes it (one SHA-256 bank, PCR 0-9).
+    fn attest_with_reset(reset: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&attest_envelope::tpm::TPM_GENERATED_VALUE.to_be_bytes());
+        v.extend_from_slice(&attest_envelope::tpm::TPM_ST_ATTEST_QUOTE.to_be_bytes());
+        for b in [&[0u8; 34][..], &[0u8; 32][..]] {
+            v.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            v.extend_from_slice(b);
+        }
+        v.extend_from_slice(&7u64.to_be_bytes()); // clock
+        v.extend_from_slice(&reset.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes()); // restartCount
+        v.push(1); // safe
+        v.extend_from_slice(&0u64.to_be_bytes()); // firmwareVersion
+        v.extend_from_slice(&1u32.to_be_bytes());
+        v.extend_from_slice(&0x000Bu16.to_be_bytes());
+        v.extend_from_slice(&[3, 0xff, 0x03, 0x00]);
+        v.extend_from_slice(&32u16.to_be_bytes());
+        v.extend_from_slice(&[0x22; 32]);
+        v
+    }
+
+    #[test]
+    fn the_ima_list_is_named_by_the_quotes_reset_count_and_only_grows() {
+        let d = tmpdir("ima");
+        let out = d.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let src = d.join("ima.bin");
+        assert_eq!(reset_count(&attest_with_reset(243)).unwrap(), 243);
+        assert!(save_ima_log(&out, &src, &attest_with_reset(243)).unwrap().is_none(), "no list: nothing to do");
+        fs::write(&src, b"AAAA").unwrap();
+        let p = save_ima_log(&out, &src, &attest_with_reset(243)).unwrap().unwrap();
+        assert_eq!(p.file_name().unwrap(), "ima-r0000000243.bin");
+        assert!(save_ima_log(&out, &src, &attest_with_reset(243)).unwrap().is_none(), "same list");
+        fs::write(&src, b"AAAABB").unwrap();
+        assert!(save_ima_log(&out, &src, &attest_with_reset(243)).unwrap().is_some(), "grown");
+        fs::write(&src, b"AAAA").unwrap();
+        assert!(save_ima_log(&out, &src, &attest_with_reset(243)).unwrap().is_none(), "a shorter copy");
+        assert_eq!(fs::read(&p).unwrap(), b"AAAABB", "the longer list stays");
+        fs::write(&src, b"XYZXYZXYZ").unwrap();
+        assert!(save_ima_log(&out, &src, &attest_with_reset(243)).is_err(), "another boot under the same count");
+        assert_eq!(fs::read(&p).unwrap(), b"AAAABB", "and the earlier evidence is kept");
+        assert!(save_ima_log(&out, &src, &attest_with_reset(244)).unwrap().is_some(), "next boot, own file");
+        assert!(save_ima_log(&out, &src, &[0u8; 10]).is_err(), "not a quote");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn ima_lists_beyond_the_limit_go_oldest_first() {
+        let d = tmpdir("ima-prune");
+        for r in [5u32, 1, 9, 3] {
+            fs::write(d.join(format!("ima-r{r:010}.bin")), b"x").unwrap();
+        }
+        fs::write(d.join("ima-rnotes.bin"), b"x").unwrap();
+        prune_ima_logs(&d, 2).unwrap();
+        assert_eq!(listing(&d), vec!["ima-r0000000005.bin", "ima-r0000000009.bin", "ima-rnotes.bin"]);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
