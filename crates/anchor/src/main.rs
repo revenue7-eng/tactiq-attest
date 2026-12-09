@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use attest_anchor::ledger::Stamp;
 
-use crate::core::{AnchorTpm, LedgerStore, Reply, Service};
+use crate::core::{inspect, AnchorTpm, LedgerStore, Reply, Seen, Service};
 use crate::proto::{encode_reply, parse_peers, parse_request, Request, LINE_MAX};
 
 const DATA_DIR: &str = "/data/tactiq/anchor";
@@ -57,7 +57,9 @@ fn peers_path() -> PathBuf {
 fn run_dir() -> PathBuf {
     env_or("TACTIQ_ANCHOR_RUN", RUN_DIR)
 }
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// A local peer that has connected has its line ready; one that is slower
+/// than this holds up the seal of the gateway behind it, so it is cut off.
+const IO_TIMEOUT: Duration = Duration::from_millis(250);
 /// How often the loop looks for waiting heads when nobody calls.
 const TICK: Duration = Duration::from_millis(500);
 
@@ -203,6 +205,9 @@ fn peer_uid(s: &UnixStream) -> Result<u32, String> {
 }
 
 fn serve() -> Result<(), String> {
+    for l in verify_indexes()? {
+        eprintln!("tactiq-anchor: index {l}");
+    }
     let pp = peers_path();
     let peers = parse_peers(&std::fs::read_to_string(&pp).map_err(|e| format!("read {}: {e}", pp.display()))?)?;
     let (_held, mut svc, st) = open_service()?;
@@ -277,37 +282,71 @@ fn handle(
     }
 }
 
-/// The index names the TPM reports must be the ones computed from the
-/// definitions; a certify names the index by this value.
-fn check_names() -> Result<(), String> {
-    for (idx, want) in [
-        (attest_tpm::ANCHOR_NV_INDEX, attest_anchor::anchor_index_name()),
-        (attest_tpm::GATEWAY_EPOCH_NV, attest_anchor::gateway_epoch_index_name()),
+/// Both indexes must be exactly the ones DDR-008 defines, or the service
+/// does not start. The anchor index: extend, authwrite, authread, not
+/// orderly. The epoch counter: counter, authwrite, authread, not orderly,
+/// already written. An orderly counter keeps its value in RAM and writes NV
+/// only at an orderly shutdown; after a power cut it would read lower, an
+/// epoch would come again, and an approval of that earlier epoch with it
+/// (decision 11, DDR-006). Once written, the name the TPM reports must be
+/// the one computed from the definition: a certify names the index by it.
+/// Returns one line per index for the log.
+fn verify_indexes() -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (idx, want_attrs, want_name, must_be_written) in [
+        (attest_tpm::ANCHOR_NV_INDEX, attest_tpm::ANCHOR_NV_ATTRIBUTES, attest_anchor::anchor_index_name(), false),
+        (
+            attest_tpm::GATEWAY_EPOCH_NV,
+            attest_tpm::GATEWAY_EPOCH_NV_ATTRIBUTES,
+            attest_anchor::gateway_epoch_index_name(),
+            true,
+        ),
     ] {
-        if !attest_tpm::nv_written(attest_tpm::nv_attributes(idx)?) {
-            println!("name {idx}       not written yet, not compared");
+        let attrs = attest_tpm::nv_attributes(idx)?;
+        attest_tpm::check_exact_attributes(idx, attrs, want_attrs)?;
+        if !attest_tpm::nv_written(attrs) {
+            if must_be_written {
+                return Err(format!("{idx} was defined but never written; run tactiq-anchor define"));
+            }
+            out.push(format!("{idx} attributes 0x{attrs:08x}, not written yet"));
             continue;
         }
         let got = attest_tpm::nv_name(idx)?;
-        if got != want {
+        if got != want_name {
             return Err(format!(
                 "{idx}: the TPM names it {}, the definition gives {}",
                 attest_anchor::hex(&got),
-                attest_anchor::hex(&want)
+                attest_anchor::hex(&want_name)
             ));
         }
-        println!("name {idx}       {} (matches the definition)", attest_anchor::hex(&got));
+        out.push(format!("{idx} attributes 0x{attrs:08x}, name {} matches the definition", attest_anchor::hex(&got)));
     }
-    Ok(())
+    Ok(out)
 }
 
+/// Reads, reports, writes nothing: no lock, no torn tail cut, no extend
+/// finished, no break written. It may run beside serve.
 fn check() -> Result<(), String> {
-    let (_held, svc, st) = open_service()?;
-    check_names()?;
-    println!("ledger entries   {}", st.entries);
-    println!("torn tail cut    {} bytes", st.torn_tail_cut);
-    println!("index            {:?}", st.reconciled);
-    println!("index holds      {}", svc.expected());
+    for l in verify_indexes()? {
+        println!("index {l}");
+    }
+    let lp = ledger_path();
+    let bytes = match std::fs::read(&lp) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("read {}: {e}", lp.display())),
+    };
+    let i = inspect(&Real { work: PathBuf::new() }, &bytes)?;
+    println!("ledger entries   {}", i.entries);
+    println!("torn tail        {} bytes", i.torn_tail);
+    println!("ledger expects   {}", attest_anchor::hex(&i.expected));
+    let seen = match i.seen {
+        Seen::InStep => "in step".to_string(),
+        Seen::Untaken(_) => "the last anchor was not extended; serve finishes it".to_string(),
+        Seen::Cleared => format!("cleared: {}", core::CLEARED),
+        Seen::Foreign(v) => format!("holds {}, which the ledger does not give; serve writes a break", attest_anchor::hex(&v)),
+    };
+    println!("index            {seen}");
     Ok(())
 }
 

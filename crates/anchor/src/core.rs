@@ -72,6 +72,65 @@ pub enum Reply {
     Epoch(u64),
 }
 
+/// What the index shows against the ledger. Deciding only: `reconcile`
+/// acts on it, `inspect` reports it and acts on nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    InStep,
+    /// The ledger's last anchor, by its `A`, was not extended.
+    Untaken([u8; 32]),
+    /// The index is at its initial value and the ledger expects more.
+    Cleared,
+    /// A value the ledger does not give: an extend made around the service.
+    Foreign([u8; 32]),
+}
+
+pub const CLEARED: &str = "the anchor index is at its initial value but the ledger expects more: the index was \
+     cleared or defined again; keep this ledger as the record of the earlier period and start a new one";
+
+/// No extend gives 32 zero bytes, so an index at its initial value under a
+/// ledger that expects more was cleared or defined again. That is not a
+/// break to write and go on from: the history the ledger records is not in
+/// this index at all (decision 9). The one exception is a ledger whose only
+/// anchor in the segment was never extended.
+pub fn classify(nv: &[u8; 32], full: &[u8; 32], before_last: Option<([u8; 32], [u8; 32])>) -> Seen {
+    if nv == full {
+        return Seen::InStep;
+    }
+    if let Some((before, a)) = before_last {
+        if *nv == before {
+            return Seen::Untaken(a);
+        }
+    }
+    if *nv == NV_INITIAL {
+        return Seen::Cleared;
+    }
+    Seen::Foreign(*nv)
+}
+
+/// What `check` reports: the ledger as it is on disk and what the index
+/// shows against it, without cutting a torn tail, finishing an extend or
+/// writing a break. A check run during an inquiry changes no evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub entries: usize,
+    pub torn_tail: usize,
+    pub expected: [u8; 32],
+    pub seen: Seen,
+}
+
+pub fn inspect<T: AnchorTpm>(tpm: &T, ledger: &[u8]) -> R<Inspection> {
+    let parsed = parse_ledger(ledger)?;
+    let x = expected(&parsed.entries)?;
+    let nv = tpm.nv_read()?;
+    Ok(Inspection {
+        entries: parsed.entries.len(),
+        torn_tail: parsed.torn_tail,
+        expected: x.full,
+        seen: classify(&nv, &x.full, x.before_last),
+    })
+}
+
 /// What reconciling found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reconciled {
@@ -161,37 +220,23 @@ impl<T: AnchorTpm, S: LedgerStore> Service<T, S> {
     /// Bring the index and the ledger into step before any TPM write.
     pub fn reconcile(&mut self) -> R<Reconciled> {
         let nv = self.tpm.nv_read()?;
-        if nv == self.full {
-            return Ok(Reconciled::InStep);
-        }
-        // No extend gives 32 zero bytes: an index at its initial value under
-        // a ledger that expects more was cleared or defined again. That is
-        // not a break to write and go on from: the history the ledger
-        // records is not in this index at all. A new ledger begins with it,
-        // and the old ledger with its last receipt is the record of the
-        // earlier period (decision 9).
-        let first_untaken = self.before_last.is_some_and(|(b, _)| b == NV_INITIAL);
-        if nv == NV_INITIAL && !first_untaken {
-            return Err(
-                "the anchor index is at its initial value but the ledger expects more: the index was \
-                 cleared or defined again; keep this ledger as the record of the earlier period and \
-                 start a new one"
-                    .into(),
-            );
-        }
-        if let Some((before, a)) = self.before_last {
-            if nv == before {
+        match classify(&nv, &self.full, self.before_last) {
+            Seen::InStep => Ok(Reconciled::InStep),
+            Seen::Cleared => Err(CLEARED.into()),
+            Seen::Untaken(a) => {
                 self.tpm.nv_extend(&a)?;
                 if self.tpm.nv_read()? != self.full {
                     return Err("finishing the last ledger anchor did not give the ledger's value".into());
                 }
-                return Ok(Reconciled::Completed);
+                Ok(Reconciled::Completed)
+            }
+            Seen::Foreign(nv) => {
+                self.store.append(&Entry::Note(Note::Break { observed: nv }).encode()?)?;
+                self.full = nv;
+                self.before_last = None;
+                Ok(Reconciled::Break(nv))
             }
         }
-        self.store.append(&Entry::Note(Note::Break { observed: nv }).encode()?)?;
-        self.full = nv;
-        self.before_last = None;
-        Ok(Reconciled::Break(nv))
     }
 
     fn note(&mut self, kind: &str, words: &str) {

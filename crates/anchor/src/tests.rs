@@ -10,7 +10,7 @@ use attest_anchor::ledger::{parse_ledger, Entry, Note, Stamp};
 use attest_anchor::replay::{replay, NvMatch};
 use attest_anchor::{extend, hex, line_hash, NV_INITIAL};
 
-use crate::core::{AnchorTpm, LedgerStore, Peer, Reconciled, Reply, Service};
+use crate::core::{inspect, AnchorTpm, LedgerStore, Peer, Reconciled, Reply, Seen, Service};
 
 const MIN: u64 = 60_000;
 const DAY: u64 = 24 * 60 * MIN;
@@ -428,4 +428,33 @@ fn seal_confirmed_by_index() {
     let mut s = start(&t, &m);
     t.drop_extend.set(true);
     assert!(matches!(s.seal(&peer("gateway"), CTX, 1, [1; 32]), Reply::Refused(_)));
+}
+
+// check reports what serve would do and does none of it: an inquiry that
+// runs it changes no evidence.
+#[test]
+fn inspect_changes_nothing() {
+    let (t, m) = (Fake::default(), Mem::default());
+    let (_, w) = journal(5);
+    {
+        let mut s = start(&t, &m);
+        assert_eq!(s.head(&peer("witness"), CTX, 2, w.head_at(2).unwrap()), Reply::Sealed);
+        t.fail_extend.set(true);
+        assert!(matches!(s.head(&peer("witness"), CTX, 5, w.head_at(5).unwrap()), Reply::Refused(_)));
+        t.fail_extend.set(false);
+    }
+    m.0.borrow_mut().extend_from_slice(b"anchor sha");
+    let (ledger, nv, n) = (m.0.borrow().clone(), t.nv.get(), t.extends.get());
+    let i = inspect(&&t, &ledger).unwrap();
+    assert!(matches!(i.seen, Seen::Untaken(_)));
+    assert_eq!(i.torn_tail, 10);
+    assert_eq!((m.0.borrow().clone(), t.nv.get(), t.extends.get()), (ledger.clone(), nv, n));
+    // and a foreign extend: reported, no break written
+    t.nv.set(extend(&t.nv.get(), &[0xEE; 32]));
+    let i = inspect(&&t, &ledger).unwrap();
+    assert!(matches!(i.seen, Seen::Foreign(_)));
+    assert_eq!(*m.0.borrow(), ledger);
+    // and a cleared index
+    t.nv.set(NV_INITIAL);
+    assert_eq!(inspect(&&t, &ledger).unwrap().seen, Seen::Cleared);
 }
