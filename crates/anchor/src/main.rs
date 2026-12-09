@@ -1,0 +1,329 @@
+//! tactiq-anchor: the journal anchor service of DDR-008.
+//!
+//! A separate service beside tactiq-stop, not a mode of it (decision 6): the
+//! stop service must fail closed and the gateway depends on it; a fault here
+//! must not reach it. This service holds the anchor index (`0x01500018`)
+//! and the gateway epoch counter (`0x01500019`); journal writers hold
+//! neither and reach it over a local socket.
+//!
+//! ```text
+//! tactiq-anchor serve     listen on the socket
+//! tactiq-anchor define    define both indexes (needs the owner secret)
+//! tactiq-anchor check     start without listening: reconcile and report
+//! ```
+
+mod bucket;
+mod core;
+mod proto;
+#[cfg(test)]
+mod tests;
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use attest_anchor::ledger::Stamp;
+
+use crate::core::{AnchorTpm, LedgerStore, Reply, Service};
+use crate::proto::{encode_reply, parse_peers, parse_request, Request, LINE_MAX};
+
+const LEDGER: &str = "/data/tactiq/anchor/ledger";
+/// Held for the life of any process that opens the ledger: one writer of
+/// ledger and index at a time, `check` included.
+const LOCK: &str = "/data/tactiq/anchor/lock";
+const PEERS: &str = "/etc/tactiq/anchor/peers";
+const RUN_DIR: &str = "/run/tactiq-anchor";
+const SOCKET: &str = "/run/tactiq-anchor/anchor.sock";
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often the loop looks for waiting heads when nobody calls.
+const TICK: Duration = Duration::from_millis(500);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("serve") => serve(),
+        Some("define") => define(),
+        Some("check") => check(),
+        _ => Err("usage: tactiq-anchor serve|define|check".into()),
+    };
+    if let Err(e) = r {
+        eprintln!("tactiq-anchor: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// The chip, through attest-tpm and tpm2-tools.
+struct Real {
+    work: PathBuf,
+}
+
+impl AnchorTpm for Real {
+    fn nv_read(&self) -> Result<[u8; 32], String> {
+        attest_tpm::anchor_nv_read()
+    }
+    fn nv_extend(&self, a: &[u8; 32]) -> Result<(), String> {
+        attest_tpm::anchor_nv_extend(a, &self.work)
+    }
+    fn clock(&self) -> Result<Stamp, String> {
+        let (clock, reset_count, restart_count) = attest_tpm::read_clock()?;
+        Ok(Stamp { clock, reset_count, restart_count })
+    }
+    fn epoch_read(&self) -> Result<u64, String> {
+        attest_tpm::gateway_epoch_read()
+    }
+    fn epoch_increment(&self) -> Result<(), String> {
+        attest_tpm::gateway_epoch_increment()
+    }
+}
+
+/// The ledger file: appended with O_APPEND, each line fsynced before the
+/// append returns (decision 13).
+struct LedgerFile {
+    path: PathBuf,
+}
+
+impl LedgerStore for LedgerFile {
+    fn load(&mut self) -> Result<Vec<u8>, String> {
+        match std::fs::read(&self.path) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // First start: create it and make its directory entry
+                // durable, so the first anchor cannot vanish with it.
+                OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(&self.path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| format!("create {}: {e}", self.path.display()))?;
+                sync_dir(&self.path)?;
+                Ok(Vec::new())
+            }
+            Err(e) => Err(format!("read {}: {e}", self.path.display())),
+        }
+    }
+
+    fn truncate(&mut self, len: u64) -> Result<(), String> {
+        let f = OpenOptions::new().write(true).open(&self.path).map_err(|e| format!("open ledger: {e}"))?;
+        f.set_len(len).and_then(|_| f.sync_all()).map_err(|e| format!("cut torn ledger tail: {e}"))
+    }
+
+    fn append(&mut self, line: &str) -> Result<(), String> {
+        let mut f = OpenOptions::new().append(true).open(&self.path).map_err(|e| format!("open ledger: {e}"))?;
+        let mut b = line.as_bytes().to_vec();
+        b.push(b'\n');
+        f.write_all(&b).and_then(|_| f.sync_all()).map_err(|e| format!("append ledger: {e}"))
+    }
+}
+
+fn sync_dir(p: &Path) -> Result<(), String> {
+    let d = p.parent().ok_or("ledger path has no directory")?;
+    File::open(d).and_then(|f| f.sync_all()).map_err(|e| format!("sync {}: {e}", d.display()))
+}
+
+fn work_dir() -> Result<PathBuf, String> {
+    let w = Path::new(RUN_DIR).join("work");
+    std::fs::create_dir_all(&w).map_err(|e| format!("create {}: {e}", w.display()))?;
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", w.display()))?;
+    Ok(w)
+}
+
+/// Take the service lock or refuse: a second process that reconciled while
+/// the first one runs would see the first one's extends as foreign and
+/// write a break, destroying the proof of the history.
+fn lock(path: &Path) -> Result<File, String> {
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    // SAFETY: flock on an fd owned by `f`, which outlives the call.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "{} is held by another tactiq-anchor process; stop it first ({})",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(f)
+}
+
+fn open_service() -> Result<(File, Service<Real, LedgerFile>, core::Start), String> {
+    let held = lock(Path::new(LOCK))?;
+    let tpm = Real { work: work_dir()? };
+    let (svc, st) = Service::start(tpm, LedgerFile { path: PathBuf::from(LEDGER) })?;
+    Ok((held, svc, st))
+}
+
+/// The uid of the process on the other end of the socket.
+fn peer_uid(s: &UnixStream) -> Result<u32, String> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len are valid for writes of the sizes given; the fd
+    // is an open socket owned by `s` for the duration of the call.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(format!("SO_PEERCRED: {}", std::io::Error::last_os_error()));
+    }
+    Ok(cred.uid)
+}
+
+fn serve() -> Result<(), String> {
+    let peers = parse_peers(&std::fs::read_to_string(PEERS).map_err(|e| format!("read {PEERS}: {e}"))?)?;
+    let (_held, mut svc, st) = open_service()?;
+    eprintln!(
+        "tactiq-anchor: ledger {} entries, torn tail cut {} bytes, index {:?}, expects {}",
+        st.entries,
+        st.torn_tail_cut,
+        st.reconciled,
+        svc.expected()
+    );
+    let _ = std::fs::remove_file(SOCKET);
+    let l = UnixListener::bind(SOCKET).map_err(|e| format!("bind {SOCKET}: {e}"))?;
+    // Anyone may connect; only a uid in the peer table is answered with
+    // anything but a refusal. SELinux narrows who may connect (decision 10).
+    std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o666))
+        .map_err(|e| format!("chmod {SOCKET}: {e}"))?;
+    l.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
+    loop {
+        // Wait for a connection or the next tick, whichever comes first: a
+        // seal is answered when it arrives, not at the end of a sleep.
+        if readable(&l, TICK) {
+            match l.accept() {
+                Ok((mut s, _)) => {
+                    let reply = handle(&mut s, &peers, &mut svc);
+                    let _ = s.write_all(format!("{}\n", encode_reply(&reply)).as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => eprintln!("tactiq-anchor: accept: {e}"),
+            }
+        }
+        svc.tick();
+    }
+}
+
+/// Whether the listener has a connection within `wait`.
+fn readable(l: &UnixListener, wait: Duration) -> bool {
+    let mut p = libc::pollfd { fd: l.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd, valid for the call.
+    let n = unsafe { libc::poll(&mut p, 1, wait.as_millis() as libc::c_int) };
+    n > 0 && p.revents & libc::POLLIN != 0
+}
+
+fn handle(
+    s: &mut UnixStream,
+    peers: &std::collections::BTreeMap<u32, core::Peer>,
+    svc: &mut Service<Real, LedgerFile>,
+) -> Reply {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+    let uid = match peer_uid(s) {
+        Ok(u) => u,
+        Err(e) => return Reply::Refused(e),
+    };
+    let Some(peer) = peers.get(&uid) else {
+        return Reply::Refused(format!("uid {uid} is not in the peer table"));
+    };
+    let mut line = String::new();
+    let mut r = BufReader::new(s.take(LINE_MAX as u64 + 1));
+    match r.read_line(&mut line) {
+        Ok(_) if line.ends_with('\n') => line.pop(),
+        Ok(_) => return Reply::Refused("request is not one line under 256 bytes".into()),
+        Err(e) => return Reply::Refused(format!("read: {e}")),
+    };
+    match parse_request(&line) {
+        Ok(Request::Head { ctx, seq, head }) => svc.head(peer, ctx, seq, head),
+        Ok(Request::Seal { ctx, seq, head }) => svc.seal(peer, ctx, seq, head),
+        Ok(Request::Epoch) => svc.new_epoch(peer),
+        Err(e) => Reply::Refused(e),
+    }
+}
+
+fn check() -> Result<(), String> {
+    let (_held, svc, st) = open_service()?;
+    println!("ledger entries   {}", st.entries);
+    println!("torn tail cut    {} bytes", st.torn_tail_cut);
+    println!("index            {:?}", st.reconciled);
+    println!("index holds      {}", svc.expected());
+    Ok(())
+}
+
+fn define() -> Result<(), String> {
+    let (a, e) = (attest_tpm::ANCHOR_NV_INDEX, attest_tpm::GATEWAY_EPOCH_NV);
+    if attest_tpm::nv_defined(a)? {
+        let attrs = attest_tpm::nv_attributes(a)?;
+        attest_tpm::check_exact_attributes(a, attrs, attest_tpm::ANCHOR_NV_ATTRIBUTES)?;
+        println!("{a} already defined, attributes 0x{attrs:08x}");
+    } else {
+        attest_tpm::anchor_nv_define()?;
+        println!("{a} defined");
+    }
+    if attest_tpm::nv_defined(e)? {
+        let attrs = attest_tpm::nv_attributes(e)?;
+        attest_tpm::check_exact_attributes(e, attrs, attest_tpm::GATEWAY_EPOCH_NV_ATTRIBUTES)?;
+        if !attest_tpm::nv_written(attrs) {
+            attest_tpm::gateway_epoch_increment()?;
+        }
+        println!("{e} already defined, attributes 0x{attrs:08x}");
+    } else {
+        attest_tpm::gateway_epoch_nv_define()?;
+        println!("{e} defined, value {}", attest_tpm::gateway_epoch_read()?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn second_holder_is_refused() {
+        let d = std::env::temp_dir().join(format!("tactiq-anchor-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("lock");
+        let first = lock(&p).unwrap();
+        let e = lock(&p).unwrap_err();
+        assert!(e.contains("held by another"), "{e}");
+        drop(first);
+        assert!(lock(&p).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_waiting_connection_is_seen_at_once() {
+        let d = std::env::temp_dir().join(format!("tactiq-anchor-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s");
+        let _ = std::fs::remove_file(&p);
+        let l = UnixListener::bind(&p).unwrap();
+        assert!(!readable(&l, Duration::from_millis(20)));
+        let _c = UnixStream::connect(&p).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(readable(&l, Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn peer_uid_is_ours() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(peer_uid(&a).unwrap(), unsafe { libc::getuid() });
+    }
+}

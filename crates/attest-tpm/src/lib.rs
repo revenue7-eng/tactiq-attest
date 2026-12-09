@@ -822,6 +822,163 @@ pub fn quote_qualified(qd: &[u8], spec: &str, attest: &Path, sig: &Path) -> R<()
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Journal anchor (DDR-008): the extend index that holds every anchored
+// journal head, the gateway epoch counter, and the TPM clock that times the
+// anchor service's buckets. The service holds these; no other caller does.
+// ---------------------------------------------------------------------------
+
+/// The anchor index (DDR-008 decision 1).
+pub const ANCHOR_NV_INDEX: &str = "0x1500018";
+/// The gateway epoch counter (DDR-008 decision 11).
+pub const GATEWAY_EPOCH_NV: &str = "0x1500019";
+
+const TPM_NT_EXTEND: u32 = 0x4 << 4;
+/// Extend, authwrite, authread; not orderly. Written is added by the TPM.
+pub const ANCHOR_NV_ATTRIBUTES: u32 = TPM_NT_EXTEND | TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD;
+const ANCHOR_NV_ATTRIBUTES_ARG: &str = "nt=extend|authread|authwrite";
+/// The epoch counter has the stop counter's definition.
+pub const GATEWAY_EPOCH_NV_ATTRIBUTES: u32 = COUNTER_NV_ATTRIBUTES;
+
+/// Attribute word of an NV index as the TPM reports it.
+pub fn nv_attributes(index: &str) -> R<u32> {
+    let o = run(&["tpm2_nvreadpublic", index])?;
+    parse_nv_attributes(&String::from_utf8_lossy(&o))
+}
+
+/// Whether an NV index has been written at least once.
+pub fn nv_written(attrs: u32) -> bool {
+    attrs & TPMA_NV_WRITTEN != 0
+}
+
+/// Refuse an index whose attributes, written aside, are not `want`.
+pub fn check_exact_attributes(index: &str, attrs: u32, want: u32) -> R<()> {
+    if attrs & !TPMA_NV_WRITTEN != want {
+        return Err(format!(
+            "{index} has attributes 0x{attrs:08x}; it must be exactly 0x{want:08x}, plus written"
+        ));
+    }
+    Ok(())
+}
+
+/// Define the anchor index: SHA-256 extend, 32 bytes, its own empty auth
+/// for read and write, by the owner. Needs the owner secret.
+pub fn anchor_nv_define() -> R<()> {
+    run_owner(&[
+        "tpm2_nvdefine", ANCHOR_NV_INDEX, "-C", "o", "-s", "32", "-g", "sha256", "-a", ANCHOR_NV_ATTRIBUTES_ARG,
+    ])?;
+    Ok(())
+}
+
+/// Define the gateway epoch counter, the way the stop counter is defined,
+/// and give it its first increment so it can be read.
+pub fn gateway_epoch_nv_define() -> R<()> {
+    run_owner(&["tpm2_nvdefine", GATEWAY_EPOCH_NV, "-C", "o", "-a", COUNTER_NV_ATTRIBUTES_ARG])?;
+    run(&["tpm2_nvincrement", GATEWAY_EPOCH_NV, "-C", GATEWAY_EPOCH_NV])?;
+    Ok(())
+}
+
+/// The anchor index's value. An index never extended reads as 32 zero
+/// bytes; the TPM itself refuses to read it, so that case is decided by the
+/// written attribute, read first.
+pub fn anchor_nv_read() -> R<[u8; 32]> {
+    let attrs = nv_attributes(ANCHOR_NV_INDEX)?;
+    check_exact_attributes(ANCHOR_NV_INDEX, attrs, ANCHOR_NV_ATTRIBUTES)?;
+    if !nv_written(attrs) {
+        return Ok([0u8; 32]);
+    }
+    let raw = run(&["tpm2_nvread", ANCHOR_NV_INDEX, "-C", ANCHOR_NV_INDEX, "--size", "32"])?;
+    if raw.len() != 32 {
+        return Err(format!("anchor index read returned {} bytes, expected 32", raw.len()));
+    }
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&raw);
+    Ok(b)
+}
+
+/// Extend the anchor index with `a`, with its own (empty) auth. `work` must
+/// be a directory private to the caller: the input goes through a file.
+pub fn anchor_nv_extend(a: &[u8; 32], work: &Path) -> R<()> {
+    let f = work.join("anchor.in");
+    std::fs::write(&f, a).map_err(|e| format!("write {}: {e}", f.display()))?;
+    let fs_ = f.to_string_lossy().to_string();
+    run(&["tpm2_nvextend", ANCHOR_NV_INDEX, "-C", ANCHOR_NV_INDEX, "-i", &fs_])?;
+    Ok(())
+}
+
+/// The gateway epoch counter's value.
+pub fn gateway_epoch_read() -> R<u64> {
+    let raw = run(&["tpm2_nvread", GATEWAY_EPOCH_NV, "-C", GATEWAY_EPOCH_NV, "--size", "8"])?;
+    if raw.len() != 8 {
+        return Err(format!("epoch counter read returned {} bytes, expected 8", raw.len()));
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&raw);
+    Ok(u64::from_be_bytes(b))
+}
+
+/// Advance the gateway epoch counter by one.
+pub fn gateway_epoch_increment() -> R<()> {
+    run(&["tpm2_nvincrement", GATEWAY_EPOCH_NV, "-C", GATEWAY_EPOCH_NV])?;
+    Ok(())
+}
+
+/// `TPM2_ReadClock`: (clock in ms, resetCount, restartCount). Writes no NV.
+pub fn read_clock() -> R<(u64, u32, u32)> {
+    let o = run(&["tpm2_readclock"])?;
+    parse_readclock(&String::from_utf8_lossy(&o))
+}
+
+/// The `clock_info` block of `tpm2_readclock` output.
+pub fn parse_readclock(listing: &str) -> R<(u64, u32, u32)> {
+    let mut lines = listing.lines().map(str::trim);
+    lines.by_ref().find(|l| *l == "clock_info:").ok_or("no clock_info block in tpm2_readclock output")?;
+    let (mut clock, mut reset, mut restart) = (None, None, None);
+    for l in lines {
+        if let Some(v) = l.strip_prefix("clock:") {
+            clock = Some(v.trim().parse::<u64>().map_err(|e| format!("clock {v}: {e}"))?);
+        } else if let Some(v) = l.strip_prefix("reset_count:") {
+            reset = Some(v.trim().parse::<u32>().map_err(|e| format!("reset_count {v}: {e}"))?);
+        } else if let Some(v) = l.strip_prefix("restart_count:") {
+            restart = Some(v.trim().parse::<u32>().map_err(|e| format!("restart_count {v}: {e}"))?);
+        }
+    }
+    match (clock, reset, restart) {
+        (Some(c), Some(r), Some(s)) => Ok((c, r, s)),
+        _ => Err("tpm2_readclock output lacks clock, reset_count or restart_count".into()),
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    #[test]
+    fn anchor_attributes_word() {
+        // The same word attest-anchor computes its index name from.
+        assert_eq!(ANCHOR_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2004_0044);
+        assert_eq!(GATEWAY_EPOCH_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2004_0014);
+    }
+
+    #[test]
+    fn readclock_parses() {
+        let out = "time: 13673142\nclock_info:\n  clock: 13673142\n  reset_count: 3\n  restart_count: 1\n  safe: yes\n";
+        assert_eq!(parse_readclock(out).unwrap(), (13673142, 3, 1));
+        assert!(parse_readclock("time: 5\n").is_err());
+        assert!(parse_readclock("clock_info:\n  clock: x\n  reset_count: 1\n  restart_count: 0\n").is_err());
+    }
+
+    #[test]
+    fn exact_attributes() {
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2004_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x0004_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
+        // orderly (bit 26) added: refused
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2404_0044, ANCHOR_NV_ATTRIBUTES).is_err());
+        // a counter where an extend index is expected: refused
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2004_0014, ANCHOR_NV_ATTRIBUTES).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
