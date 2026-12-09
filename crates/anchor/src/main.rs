@@ -11,6 +11,11 @@
 //! tactiq-anchor define    define both indexes (needs the owner secret)
 //! tactiq-anchor check     start without listening: reconcile and report
 //! ```
+//!
+//! Paths, as tactiq-agent does it, default to the device's and can be moved
+//! for a test run: `TACTIQ_ANCHOR_DIR` (ledger and lock),
+//! `TACTIQ_ANCHOR_PEERS` (peer table), `TACTIQ_ANCHOR_RUN` (socket and
+//! scratch). The TPM is whatever `TPM2TOOLS_TCTI` names.
 
 mod bucket;
 mod core;
@@ -31,13 +36,27 @@ use attest_anchor::ledger::Stamp;
 use crate::core::{AnchorTpm, LedgerStore, Reply, Service};
 use crate::proto::{encode_reply, parse_peers, parse_request, Request, LINE_MAX};
 
-const LEDGER: &str = "/data/tactiq/anchor/ledger";
-/// Held for the life of any process that opens the ledger: one writer of
-/// ledger and index at a time, `check` included.
-const LOCK: &str = "/data/tactiq/anchor/lock";
+const DATA_DIR: &str = "/data/tactiq/anchor";
 const PEERS: &str = "/etc/tactiq/anchor/peers";
 const RUN_DIR: &str = "/run/tactiq-anchor";
-const SOCKET: &str = "/run/tactiq-anchor/anchor.sock";
+
+fn env_or(key: &str, default: &str) -> PathBuf {
+    PathBuf::from(std::env::var(key).unwrap_or_else(|_| default.to_string()))
+}
+fn ledger_path() -> PathBuf {
+    env_or("TACTIQ_ANCHOR_DIR", DATA_DIR).join("ledger")
+}
+/// Held for the life of any process that opens the ledger: one writer of
+/// ledger and index at a time, `check` included.
+fn lock_path() -> PathBuf {
+    env_or("TACTIQ_ANCHOR_DIR", DATA_DIR).join("lock")
+}
+fn peers_path() -> PathBuf {
+    env_or("TACTIQ_ANCHOR_PEERS", PEERS)
+}
+fn run_dir() -> PathBuf {
+    env_or("TACTIQ_ANCHOR_RUN", RUN_DIR)
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often the loop looks for waiting heads when nobody calls.
 const TICK: Duration = Duration::from_millis(500);
@@ -126,7 +145,7 @@ fn sync_dir(p: &Path) -> Result<(), String> {
 }
 
 fn work_dir() -> Result<PathBuf, String> {
-    let w = Path::new(RUN_DIR).join("work");
+    let w = run_dir().join("work");
     std::fs::create_dir_all(&w).map_err(|e| format!("create {}: {e}", w.display()))?;
     std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod {}: {e}", w.display()))?;
@@ -156,9 +175,9 @@ fn lock(path: &Path) -> Result<File, String> {
 }
 
 fn open_service() -> Result<(File, Service<Real, LedgerFile>, core::Start), String> {
-    let held = lock(Path::new(LOCK))?;
+    let held = lock(&lock_path())?;
     let tpm = Real { work: work_dir()? };
-    let (svc, st) = Service::start(tpm, LedgerFile { path: PathBuf::from(LEDGER) })?;
+    let (svc, st) = Service::start(tpm, LedgerFile { path: ledger_path() })?;
     Ok((held, svc, st))
 }
 
@@ -184,7 +203,8 @@ fn peer_uid(s: &UnixStream) -> Result<u32, String> {
 }
 
 fn serve() -> Result<(), String> {
-    let peers = parse_peers(&std::fs::read_to_string(PEERS).map_err(|e| format!("read {PEERS}: {e}"))?)?;
+    let pp = peers_path();
+    let peers = parse_peers(&std::fs::read_to_string(&pp).map_err(|e| format!("read {}: {e}", pp.display()))?)?;
     let (_held, mut svc, st) = open_service()?;
     eprintln!(
         "tactiq-anchor: ledger {} entries, torn tail cut {} bytes, index {:?}, expects {}",
@@ -193,12 +213,14 @@ fn serve() -> Result<(), String> {
         st.reconciled,
         svc.expected()
     );
-    let _ = std::fs::remove_file(SOCKET);
-    let l = UnixListener::bind(SOCKET).map_err(|e| format!("bind {SOCKET}: {e}"))?;
+    let sock = run_dir().join("anchor.sock");
+    let _ = std::fs::remove_file(&sock);
+    let l = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
     // Anyone may connect; only a uid in the peer table is answered with
     // anything but a refusal. SELinux narrows who may connect (decision 10).
-    std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o666))
-        .map_err(|e| format!("chmod {SOCKET}: {e}"))?;
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o666))
+        .map_err(|e| format!("chmod {}: {e}", sock.display()))?;
+    eprintln!("tactiq-anchor: listening on {}", sock.display());
     l.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
     loop {
         // Wait for a connection or the next tick, whichever comes first: a
@@ -255,8 +277,33 @@ fn handle(
     }
 }
 
+/// The index names the TPM reports must be the ones computed from the
+/// definitions; a certify names the index by this value.
+fn check_names() -> Result<(), String> {
+    for (idx, want) in [
+        (attest_tpm::ANCHOR_NV_INDEX, attest_anchor::anchor_index_name()),
+        (attest_tpm::GATEWAY_EPOCH_NV, attest_anchor::gateway_epoch_index_name()),
+    ] {
+        if !attest_tpm::nv_written(attest_tpm::nv_attributes(idx)?) {
+            println!("name {idx}       not written yet, not compared");
+            continue;
+        }
+        let got = attest_tpm::nv_name(idx)?;
+        if got != want {
+            return Err(format!(
+                "{idx}: the TPM names it {}, the definition gives {}",
+                attest_anchor::hex(&got),
+                attest_anchor::hex(&want)
+            ));
+        }
+        println!("name {idx}       {} (matches the definition)", attest_anchor::hex(&got));
+    }
+    Ok(())
+}
+
 fn check() -> Result<(), String> {
     let (_held, svc, st) = open_service()?;
+    check_names()?;
     println!("ledger entries   {}", st.entries);
     println!("torn tail cut    {} bytes", st.torn_tail_cut);
     println!("index            {:?}", st.reconciled);

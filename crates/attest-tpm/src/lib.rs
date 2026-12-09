@@ -846,6 +846,12 @@ pub fn nv_attributes(index: &str) -> R<u32> {
     parse_nv_attributes(&String::from_utf8_lossy(&o))
 }
 
+/// The TPM name of an NV index, as `tpm2_nvreadpublic` reports it.
+pub fn nv_name(index: &str) -> R<Vec<u8>> {
+    let o = run(&["tpm2_nvreadpublic", index])?;
+    parse_nv_name(&String::from_utf8_lossy(&o))
+}
+
 /// Whether an NV index has been written at least once.
 pub fn nv_written(attrs: u32) -> bool {
     attrs & TPMA_NV_WRITTEN != 0
