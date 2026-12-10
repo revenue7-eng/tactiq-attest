@@ -2,6 +2,13 @@
 # Some contain 0x0a and no NUL, so git would guess "text" and an
 # autocrlf checkout would rewrite them, breaking real TPM signatures.
 crates/attest-appraise/tests/fixtures/** binary
+# The scripts that make them are text for review, kept LF on every checkout.
+# Journals and ledgers are shown in a diff but never converted: their bytes
+# are hashed into the anchors and the receipts that name them.
+crates/attest-appraise/tests/fixtures/**/*.sh text eol=lf diff merge
+crates/attest-appraise/tests/fixtures/**/*.py text eol=lf diff merge
+crates/attest-appraise/tests/fixtures/**/*.jsonl -text diff
+crates/attest-appraise/tests/fixtures/**/*.ledger -text diff
 # Registrar fixtures: certificates, a key, TPM names and credential blobs.
 tools/registrar/tests/fixtures/**/*.der binary
 tools/registrar/tests/fixtures/**/*.pk8 binary

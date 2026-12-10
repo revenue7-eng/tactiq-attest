@@ -173,6 +173,17 @@ action that happened and left no trace.
    TPM has not seen it. Records it names are reported after the last
    anchor.
 
+   The receipt (`TQAR`) is the stop receipt's container under its own
+   magic. Its bundle holds the anchor state (tag `0x0007`: the ledger's
+   length and SHA-256), the certify and the nonce; the ledger travels beside
+   it as a file, since years of anchors do not fit a bundle. The certify's
+   qualifying data is SHA-256(`"tactiq-anchor/certify/v1\0"` || anchor state
+   || nonce), the quote's SHA-256(`"tactiq-anchor/quote/v1\0"` || message),
+   so neither an agent envelope nor a stop receipt passes as one; the
+   message counter is the number of anchors in the ledger. The service makes
+   it without its lock: it reads the ledger, has the TPM certify, reads the
+   ledger again, and starts over if the two reads differ.
+
 9. **A change of owner keeps the index and seals the period.** The device is
    handed to a new operator by changing the owner, endorsement and lockout
    authorizations, which leaves NV indexes in place, never by
@@ -424,3 +435,20 @@ On the bench board, the witness in replay mode: anchors taken, a receipt
 verified away from the device; an edit made to the journal, the verifier
 refuses it. In tactiq-os-selinux: the assertion of decision 10 with its test
 modules, CI green.
+
+### Shown so far
+
+Each with its expected result in the test, and each made to fail first by
+weakening the check it rests on (the weakenings are listed in the pull
+requests that added them).
+
+| Test | Where | On |
+|---|---|---|
+| 1, 8 | `crates/attest-appraise/tests/anchor_receipt_swtpm.rs` | receipts from `tactiq-anchor` on swtpm (`fixtures/anchor/make.sh`) |
+| 2, 3, 5, 11 | the same file, and `crates/attest-anchor/src/tests.rs` | the TPM's certified value; a computed value |
+| 4, 13, 14 | `crates/attest-anchor/src/tests.rs` | a computed value |
+| 7, 9, 10, 12, 14 to 18 | `crates/anchor/src/tests.rs` | the service on a fake TPM |
+| 9, 10, 14, 15, 16, 17 | `tests/anchor-tpm/run.sh` (CI job `anchor-tpm`) | the service on swtpm, through its socket |
+
+Not yet: test 6 and the writers' halves of 10 and 12 (the witness and the
+gateway, tactiq-edge); the bench board; the SELinux assertion.

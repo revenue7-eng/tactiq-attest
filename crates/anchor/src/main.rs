@@ -9,17 +9,23 @@
 //! ```text
 //! tactiq-anchor serve     listen on the socket
 //! tactiq-anchor define    define both indexes (needs the owner secret)
-//! tactiq-anchor check     start without listening: reconcile and report
+//! tactiq-anchor check     read and report; write nothing
+//! tactiq-anchor receipt NONCE_HEX OUT
+//!                         the anchor receipt (TQAR) for a verifier's nonce,
+//!                         and OUT.ledger beside it
 //! ```
 //!
 //! Paths, as tactiq-agent does it, default to the device's and can be moved
 //! for a test run: `TACTIQ_ANCHOR_DIR` (ledger and lock),
 //! `TACTIQ_ANCHOR_PEERS` (peer table), `TACTIQ_ANCHOR_RUN` (socket and
-//! scratch). The TPM is whatever `TPM2TOOLS_TCTI` names.
+//! scratch), `TACTIQ_KEYS_DIR` (the agent's device id, read-only), and
+//! `TACTIQ_AK_HANDLE` for the AK as everywhere. The TPM is whatever
+//! `TPM2TOOLS_TCTI` names.
 
 mod bucket;
 mod core;
 mod proto;
+mod receipt;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +45,7 @@ use crate::proto::{encode_reply, parse_peers, parse_request, Request, LINE_MAX};
 const DATA_DIR: &str = "/data/tactiq/anchor";
 const PEERS: &str = "/etc/tactiq/anchor/peers";
 const RUN_DIR: &str = "/run/tactiq-anchor";
+const KEYS_DIR: &str = "/data/tactiq/keys";
 
 fn env_or(key: &str, default: &str) -> PathBuf {
     PathBuf::from(std::env::var(key).unwrap_or_else(|_| default.to_string()))
@@ -69,7 +76,11 @@ fn main() {
         Some("serve") => serve(),
         Some("define") => define(),
         Some("check") => check(),
-        _ => Err("usage: tactiq-anchor serve|define|check".into()),
+        Some("receipt") => match (args.get(1), args.get(2)) {
+            (Some(n), Some(o)) => make_receipt(n, Path::new(o)),
+            _ => Err("usage: tactiq-anchor receipt NONCE_HEX OUT".into()),
+        },
+        _ => Err("usage: tactiq-anchor serve|define|check|receipt".into()),
     };
     if let Err(e) = r {
         eprintln!("tactiq-anchor: {e}");
@@ -326,6 +337,32 @@ fn verify_indexes() -> Result<Vec<String>, String> {
 
 /// Reads, reports, writes nothing: no lock, no torn tail cut, no extend
 /// finished, no break written. It may run beside serve.
+fn make_receipt(nonce_hex: &str, out: &Path) -> Result<(), String> {
+    if !nonce_hex.len().is_multiple_of(2) || !nonce_hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("nonce: want an even number of hex digits".into());
+    }
+    let nonce: Vec<u8> =
+        (0..nonce_hex.len()).step_by(2).map(|i| u8::from_str_radix(&nonce_hex[i..i + 2], 16).unwrap()).collect();
+    for l in verify_indexes()? {
+        eprintln!("tactiq-anchor: index {l}");
+    }
+    let work = run_dir().join(format!("receipt-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", work.display()))?;
+    let keys = env_or("TACTIQ_KEYS_DIR", KEYS_DIR);
+    let made = receipt::make(&nonce, out, &ledger_path(), &keys, &work);
+    let _ = std::fs::remove_dir_all(&work);
+    let m = made?;
+    println!("receipt          {}", out.display());
+    println!("ledger           {}.ledger, {} bytes, {} anchors", out.display(), m.ledger_len, m.anchors);
+    println!("index            {:?} (the verifier decides; this is the device's view)", m.seen);
+    if m.tries > 1 {
+        println!("tries            {} (serve wrote while the receipt was being made)", m.tries);
+    }
+    Ok(())
+}
+
 fn check() -> Result<(), String> {
     for l in verify_indexes()? {
         println!("index {l}");

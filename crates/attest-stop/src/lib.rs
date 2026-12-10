@@ -343,7 +343,21 @@ pub struct Receipt {
 pub const RECEIPT_MSG_LEN: usize = 93;
 
 impl Receipt {
+    /// A stop receipt (`TQSR`).
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.encode_as(RECEIPT_MAGIC)
+    }
+
+    /// A stop receipt (`TQSR`).
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse_as(RECEIPT_MAGIC, bytes)
+    }
+
+    /// The same container under another four-byte magic. The journal anchor
+    /// receipt of DDR-008 (`TQAR`) uses it, so one codec decides the
+    /// container for both and a receipt of one kind never parses as the
+    /// other.
+    pub fn encode_as(&self, magic: &[u8; 4]) -> Result<Vec<u8>, String> {
         if self.msg.len() != RECEIPT_MSG_LEN {
             return Err(format!("receipt: message is {} bytes, expected {RECEIPT_MSG_LEN}", self.msg.len()));
         }
@@ -357,7 +371,7 @@ impl Receipt {
             }
         }
         let mut out = Vec::new();
-        out.extend_from_slice(RECEIPT_MAGIC);
+        out.extend_from_slice(magic);
         out.push(RECEIPT_VERSION);
         for v in [&self.msg, &self.quote_attest, &self.quote_sig, &self.bundle] {
             out.extend_from_slice(&(v.len() as u32).to_be_bytes());
@@ -366,9 +380,10 @@ impl Receipt {
         Ok(out)
     }
 
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 5 || &bytes[..4] != RECEIPT_MAGIC {
-            return Err("receipt: missing TQSR magic".into());
+    /// See `encode_as`.
+    pub fn parse_as(magic: &[u8; 4], bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 5 || &bytes[..4] != magic {
+            return Err(format!("receipt: missing {} magic", String::from_utf8_lossy(magic)));
         }
         if bytes[4] != RECEIPT_VERSION {
             return Err(format!("receipt: unknown version 0x{:02x}", bytes[4]));

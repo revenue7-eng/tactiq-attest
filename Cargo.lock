@@ -7,6 +7,7 @@ name = "anchor"
 version = "0.1.0"
 dependencies = [
  "attest-anchor",
+ "attest-envelope",
  "attest-tpm",
  "libc",
 ]
@@ -15,6 +16,7 @@ dependencies = [
 name = "attest-anchor"
 version = "0.1.0"
 dependencies = [
+ "attest-stop",
  "sha2",
 ]
 
@@ -22,6 +24,7 @@ dependencies = [
 name = "attest-appraise"
 version = "0.1.0"
 dependencies = [
+ "attest-anchor",
  "attest-envelope",
  "attest-stop",
  "p256",
