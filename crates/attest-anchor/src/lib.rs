@@ -12,7 +12,9 @@
 //! * what a ledger says the index must hold, the one place that decides it
 //!   (`state`);
 //! * the replay of a ledger against a value the TPM certified, and what it
-//!   says per journal (`replay`).
+//!   says per journal (`replay`);
+//! * the anchor receipt's format and the digests its signatures cover
+//!   (`receipt`).
 //!
 //! The signatures (the `NV_Certify` and the quote of a receipt) are checked
 //! elsewhere, as for the stop receipt: this crate takes the certified NV
@@ -43,6 +45,7 @@ use sha2::{Digest, Sha256};
 
 pub mod journal;
 pub mod ledger;
+pub mod receipt;
 pub mod replay;
 pub mod state;
 

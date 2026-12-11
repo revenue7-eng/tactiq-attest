@@ -22,6 +22,9 @@ attest-envelope = { path = "../attest-envelope" }
 # Stop receipts (verify_stop_receipt): the codec both sides share. sha2 only,
 # builds for wasm32.
 attest-stop = { path = "../attest-stop" }
+# Anchor receipts (verify_anchor_receipt, DDR-008): the ledger, the journal
+# rule and the replay. sha2 and attest-stop only, builds for wasm32.
+attest-anchor = { path = "../attest-anchor" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 # Reading a RIM (tactiq-rim/1): JSON values only, no derive macros; SHA-256 for
 # the composites. Both build for wasm32-unknown-unknown.

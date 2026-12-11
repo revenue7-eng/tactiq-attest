@@ -1,0 +1,6 @@
+{"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","boot_id":"b-1","type":"state_change","n":1}
+{"seq":2,"prev":"2094ecc2b3151d0014513051565b461e9a6ae377a346937c14a9ba9aabe224a5","boot_id":"b-1","type":"state_change","n":2}
+{"seq":3,"prev":"665b028eac544cd9d523a890782c3177708f721aa0fdd59742bf770982dc793a","boot_id":"b-1","type":"state_change","n":3}
+{"seq":4,"prev":"555fb3f52fad709e855ba144013426f626d31d845c9e9f768fbbd366c78cd492","boot_id":"b-1","type":"state_change","n":4}
+{"seq":5,"prev":"c2a29a8fd28d44847fae5d9efcaff6a4374331e90f7acb16c1b849e7f4fd413f","boot_id":"b-1","type":"state_change","n":5}
+{"seq":6,"prev":"43669a0a7d8cb263439dab1a2a7ad36d2e47f31cc196fc39746edd439c5fd041","boot_id":"b-1","type":"state_change","n":6}

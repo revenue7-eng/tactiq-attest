@@ -12,6 +12,7 @@
 //! Also the check of a stop receipt from the agent stop service
 //! ([`verify_stop_receipt`]): who says the agent is stopped, and since when.
 
+mod anchor;
 mod appraisal;
 mod evidence;
 mod gate1;
@@ -20,6 +21,7 @@ mod rim;
 mod stop;
 mod verdict;
 
+pub use anchor::{verify_anchor_receipt, AnchorFinding, AnchorTrust};
 pub use appraisal::{appraise, check};
 pub use evidence::EvidenceKind;
 pub use gate1::{

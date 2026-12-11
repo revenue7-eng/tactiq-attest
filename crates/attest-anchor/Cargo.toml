@@ -15,3 +15,6 @@ path = "src/lib.rs"
 # device uses it to read the ledger and the journals, browser included.
 [dependencies]
 sha2 = "0.10"
+# The receipt container, the NV certify parser and the nonce rule are the
+# stop receipt's; one codec decides them for both (DDR-008 decision 8).
+attest-stop = { path = "../attest-stop" }

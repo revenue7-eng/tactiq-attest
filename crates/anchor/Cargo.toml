@@ -16,5 +16,6 @@ path = "src/main.rs"
 # by what the request says (DDR-008 decision 16).
 [dependencies]
 attest-anchor = { path = "../attest-anchor" }
+attest-envelope = { path = "../attest-envelope" }
 attest-tpm = { path = "../attest-tpm" }
 libc = "0.2"

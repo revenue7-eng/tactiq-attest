@@ -912,6 +912,22 @@ pub fn anchor_nv_extend(a: &[u8; 32], work: &Path) -> R<()> {
     Ok(())
 }
 
+/// Have the TPM itself sign the anchor index's current value with the AK:
+/// `TPM2_NV_Certify` of its 32 bytes from offset 0, `extraData =
+/// qualifying`. Reads no NV for writing and writes none. `attest` and `sig`
+/// should be in a directory private to the caller.
+pub fn anchor_nv_certify(qualifying: &[u8; 32], attest: &Path, sig: &Path) -> R<()> {
+    let nv = ANCHOR_NV_INDEX;
+    let hex: String = qualifying.iter().map(|b| format!("{b:02x}")).collect();
+    let (a, s) = (attest.to_string_lossy().to_string(), sig.to_string_lossy().to_string());
+    let h = ak_handle()?;
+    run(&[
+        "tpm2_nvcertify", "-C", &h, "-c", nv, "-g", "sha256", "-s", "ecdsa", "-f", "plain",
+        "-q", &hex, "--size", "32", "--offset", "0", "--attestation", &a, "-o", &s, nv,
+    ])?;
+    Ok(())
+}
+
 /// The gateway epoch counter's value.
 pub fn gateway_epoch_read() -> R<u64> {
     let raw = run(&["tpm2_nvread", GATEWAY_EPOCH_NV, "-C", GATEWAY_EPOCH_NV, "--size", "8"])?;

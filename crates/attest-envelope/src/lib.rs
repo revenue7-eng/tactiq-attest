@@ -267,6 +267,10 @@ pub const TAG_VERIFIER_NONCE: u16 = 0x0005;
 /// index's contents. The stop service uses it for its counter, so the stop
 /// epoch in a record is vouched for by the TPM rather than by the service.
 pub const TAG_TPM_NV_CERTIFY: u16 = 0x0006;
+/// The journal anchor's state (DDR-008): the length and SHA-256 of the
+/// anchor service's ledger. Body format and its rules live in
+/// `attest-anchor`; this crate only frames it.
+pub const TAG_ANCHOR_STATE: u16 = 0x0007;
 /// Private/experimental range, inclusive. Never publicly registered.
 pub const TAG_PRIVATE_MIN: u16 = 0xFF00;
 pub const TAG_PRIVATE_MAX: u16 = 0xFFFE;
