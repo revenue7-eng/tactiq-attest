@@ -57,6 +57,17 @@ action that happened and left no trace.
    `A = SHA-256("tactiq-journal-anchor/1" || len(J) || J || ctx || seq_be64 || head)`.
    The TPM computes `NV = SHA-256(NV || A)`.
 
+   `J` is 1 to 32 bytes of `a-z`, `0-9`, `_` and `-`, and `len(J)` is one
+   byte. `head` is the SHA-256 of the line of record `seq`, its bytes without
+   the newline. Before its first extend the index reads as 32 zero bytes.
+   The rule every anchored journal's lines follow (record prefix
+   `{"seq":<n>,"prev":"<64 hex>"`, `seq` from 1 with no gap, `prev` of the
+   first record 64 zeros, a torn line accepted only before a
+   `journal_tail_incomplete` record) is written in `attest-anchor`
+   (`journal.rs`), taken from the witness, which writes exactly that. It is
+   stricter than the witness's own chain check, and it is the one a
+   verifier applies. The rest of a line is the writer's.
+
 3. **The anchor service keeps a ledger and writes it before the TPM.** For
    every anchor it appends `{J, ctx, seq, head, A}` to its own append-only
    ledger, then extends. The journals carry no line written by the service;
@@ -65,7 +76,14 @@ action that happened and left no trace.
    A power cut between ledger and extend leaves one ledger entry the TPM has
    not taken: the verifier accepts the NV value equal to the replay of the
    whole ledger, or of all but its last `anchor` entry, and says which. Any
-   other value is a mismatch.
+   other value is a mismatch. The service, at its start and before every
+   TPM write, finishes such an entry: the ledger line is durable, so the
+   intent is recorded, and the extend is done then. Without that, the next
+   extend would build on the value without it, ledger and index would part
+   for good, and every honest power cut would become a break (decision 14).
+   For the gateway this seals a `call_started` whose bus write was never
+   made; at its next start the gateway reports it as outcome unknown, the
+   rule already written for it.
 
    The ledger holds three kinds of entry: `anchor`, which is extended;
    `epoch`, a grant of a gateway epoch (decision 11), which increments the
@@ -236,7 +254,9 @@ action that happened and left no trace.
     storage can only take proof away, not add it.
 
 15. **A bucket's level is recomputed from the ledger, by the TPM clock.**
-    Each `anchor` and `epoch` entry carries the TPM clock read when it was
+    Each `anchor` entry names the bucket its token came from (`gateway` or
+    `shared`; the bucket is not part of `A`), and each `anchor` and `epoch`
+    entry carries the TPM clock read when it was
     made (`TPM2_ReadClock`: clock, `resetCount`, `restartCount`; no NV
     write). Before each spend the service replays the bucket over that
     bucket's entries in ledger order, starting full when the ledger was
@@ -245,8 +265,11 @@ action that happened and left no trace.
     neither fills nor empties a bucket. The TPM clock runs only while the
     TPM is powered, so time switched off refills nothing. After a power
     loss without orderly shutdown the clock can read lower than a value
-    already ledgered (`safe` 0); an entry stamped later than the clock now
-    counts as made now, which can only lower the level.
+    already ledgered (`safe` 0); such a reading refills nothing, and the
+    bucket refills again only once the clock passes the latest time it has
+    seen, which can only lower the level. Levels are kept in integer units
+    (a token is one day's milliseconds), so the level recomputed at start
+    is exactly the level the service had.
 
 16. **The service takes a journal's name from the caller, not from the
     request.** The service maps the identity of the peer on its socket
@@ -255,7 +278,12 @@ action that happened and left no trace.
     other name. Epoch requests are taken from the gateway's identity only.
     Otherwise any process that reaches the socket could anchor a head under
     the witness's name, and the verifier would report a forged witness
-    journal that nobody forged.
+    journal that nobody forged. uid 0 is refused in the table: where SELinux
+    does not separate them, every root process, the agent's included, would
+    be that journal's writer, so each writer runs as its own user. One
+    process holds ledger and index at a time: a second one that reconciled
+    while the first runs would take the first one's extends for foreign
+    ones and write a break.
 
 ## What holds, and what holds it
 
@@ -275,6 +303,8 @@ action that happened and left no trace.
 | NV budget, against a restart loop | the bucket levels recomputed from the ledger by the TPM clock (decision 15) |
 | NV budget, against whoever rewrites the ledger between boots | nothing: a shorter ledger gives fuller buckets; the rewrite itself shows as a break at the next extend |
 | A head anchored under another journal's name | the service, by the caller's identity (decision 16); SELinux as above |
+| Bucket levels, against the owner setting the TPM clock forward (`TPM2_ClockSet`) | nothing in the service: it gives tokens early; the owner secret is off the device |
+| The index cleared (`TPM2_Clear`) or defined again | not prevented (decision 9 forbids it by procedure); the service sees an index at its initial value under a ledger that expects more and refuses to go on, rather than writing a break; a new ledger begins, the old one with its last receipt is the record of the earlier period |
 | Wall time of a record | nothing yet: trusted time is a separate open item; an anchor is where TPM time will attach |
 
 ## Not closed
@@ -301,6 +331,12 @@ action that happened and left no trace.
   index whose write is bound to the service: a policy on the index rather
   than a password, since a password kept on the device is read by the same
   root that could extend. That is a later record.
+- **A journal started again.** Anchors of one journal name must rise in
+  `seq` across the ledger. A journal deleted and begun again from `seq` 1
+  leaves the earlier anchors pointing at records that no longer exist, and
+  the verifier reports the journal as cut; that is the right answer for a
+  deletion. There is no rotation of journals today; one would need an
+  amendment, not an exception in the verifier.
 - **The burst of the epoch bucket.** 3 is a guess at how many honest
   gateway restarts come close together (an update, a fault, a manual
   restart); like the shares, it changes by amendment once a site exists.
@@ -368,14 +404,21 @@ run, and each made to fail first by weakening the verifier:
 15. The service restarted with the shared bucket empty, and the device
     restarted (swtpm `Shutdown` and `Startup`): the bucket is still empty
     after each.
-16. A head for the witness sent from an identity mapped to another journal:
-    refused, nothing ledgered as an anchor. An epoch requested from an
-    identity other than the gateway's: refused, the counter unchanged.
+16. A request that names a journal: not a request (the protocol has no
+    field for it). A uid not in the peer table: refused. A seal or an epoch
+    from a peer the table does not allow: refused, nothing ledgered as an
+    anchor or epoch, the counter unchanged.
 17. Epochs requested faster than the epoch bucket allows: refused once it
     is empty, the counter not incremented by the refused requests.
+18. A ledger entry written and the extend not done, then the service
+    started again: the extend is finished, no break is written, and the
+    verifier sees the whole ledger.
 
-Decision 13 (order of writes) is checked by reading the code paths and by
-test 6; a power cut between an `fsync` and the next step is not simulated.
+Decision 13 (order of writes) is checked in the service by test 18 and by
+a test whose extend is done but reported failed; that the writer `fsync`s
+before handing its head is the witness's side (test 6, with the witness
+change). A power cut between an `fsync` and the next step is not
+simulated.
 
 On the bench board, the witness in replay mode: anchors taken, a receipt
 verified away from the device; an edit made to the journal, the verifier

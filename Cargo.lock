@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "attest-anchor"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "attest-appraise"
 version = "0.1.0"
 dependencies = [
