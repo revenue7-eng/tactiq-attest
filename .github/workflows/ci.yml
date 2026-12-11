@@ -24,6 +24,17 @@ jobs:
       # attest-anchor replays a ledger for whoever checks a device, browser included.
       - run: cargo build -p attest-anchor --release --target wasm32-unknown-unknown
 
+  # DDR-008: the anchor service on a software TPM, through its socket, with
+  # real peers. The only run of tactiq-anchor against a TPM rather than the
+  # fake one its unit tests use; a change in tpm2-tools output shows here.
+  anchor-tpm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools tpm2-tools
+      - run: cargo build -p anchor
+      - run: bash tests/anchor-tpm/run.sh
+
   # The registrar is its own workspace (tools/registrar/Cargo.toml), so
   # `cargo test --workspace` above does not reach it.
   registrar:

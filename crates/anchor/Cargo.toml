@@ -1,0 +1,20 @@
+[package]
+name = "anchor"
+version = "0.1.0"
+edition.workspace = true
+description = "tactiq-anchor: the journal anchor service of DDR-008, holding the TPM extend index and the gateway epoch counter"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "tactiq-anchor"
+path = "src/main.rs"
+
+# Like tactiq-stop: workspace crates, no async runtime, no serialisation
+# library. libc for one call, getsockopt(SO_PEERCRED), which std has no
+# stable API for: the service names a journal by who is on the socket, not
+# by what the request says (DDR-008 decision 16).
+[dependencies]
+attest-anchor = { path = "../attest-anchor" }
+attest-tpm = { path = "../attest-tpm" }
+libc = "0.2"
