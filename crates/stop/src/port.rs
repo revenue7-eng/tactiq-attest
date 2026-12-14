@@ -10,6 +10,10 @@ pub type R<T> = Result<T, String>;
 pub trait StopTpm {
     /// Current value of the stop counter.
     fn read_counter(&self) -> R<u64>;
+    /// TPM name of the index now at the stop counter's handle. The name
+    /// covers the index type and attributes, so an ordinary index defined at
+    /// the same handle has another name.
+    fn counter_name(&self) -> R<Vec<u8>>;
     /// Advance the stop counter by one.
     fn increment(&self) -> R<()>;
     /// TPM-signed statement of the stop counter's value, bound to
@@ -79,6 +83,10 @@ pub struct Real<'a> {
 impl StopTpm for Real<'_> {
     fn read_counter(&self) -> R<u64> {
         attest_tpm::stop_nv_read()
+    }
+
+    fn counter_name(&self) -> R<Vec<u8>> {
+        attest_tpm::stop_nv_name()
     }
 
     fn increment(&self) -> R<()> {
@@ -167,6 +175,10 @@ pub mod fake {
         /// Another writer advances the counter by `by` just before read `n`
         /// (1-based), outside any lock the service holds.
         pub bump_before_read: Cell<Option<(u32, u64)>>,
+        /// The index at the stop counter's handle was deleted and defined
+        /// again as an ordinary index (possible while the owner
+        /// authorization is empty), and its contents written by hand.
+        pub redefined: Cell<bool>,
         pub certified: RefCell<Vec<[u8; 32]>>,
         pub quoted: RefCell<Vec<[u8; 32]>>,
     }
@@ -184,6 +196,7 @@ pub mod fake {
                 double_increment: Cell::new(false),
                 certify_other_index: Cell::new(false),
                 bump_before_read: Cell::new(None),
+                redefined: Cell::new(false),
                 certified: RefCell::new(Vec::new()),
                 quoted: RefCell::new(Vec::new()),
             }
@@ -203,6 +216,14 @@ pub mod fake {
                 return Err("fake: TPM busy".into());
             }
             Ok(self.counter.get())
+        }
+
+        fn counter_name(&self) -> R<Vec<u8>> {
+            if self.redefined.get() {
+                Ok(vec![0x00, 0x0b, 0x0D])
+            } else {
+                Ok(INDEX_NAME.to_vec())
+            }
         }
 
         fn increment(&self) -> R<()> {
