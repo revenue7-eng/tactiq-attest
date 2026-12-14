@@ -82,9 +82,17 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// Every journal matches the TPM where the TPM holds anything.
+    /// Every journal matches the TPM where the TPM holds anything, and the
+    /// ledger holds no break.
+    ///
+    /// A break names a value the verifier cannot tie to anything the TPM
+    /// held before it: the service writes one after an extend made around
+    /// it, but whoever holds the storage can write one too, re-anchor edited
+    /// records after it and drop the anchors before it. Coverage after a
+    /// break is still reported, from the break's value, but it is never a
+    /// pass (DDR-008 decision 14).
     pub fn pass(&self) -> bool {
-        self.journals.iter().all(|j| j.parting.is_none())
+        self.breaks == 0 && self.journals.iter().all(|j| j.parting.is_none())
     }
 }
 

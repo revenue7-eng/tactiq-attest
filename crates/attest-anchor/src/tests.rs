@@ -205,14 +205,16 @@ fn t14_break() {
     let plain = vec![a1.clone(), a2.clone(), a3.clone()];
     assert!(replay(&plain, &after, &[("witness", &w)]).is_err());
 
-    // With it, the anchor after the break verifies; the ones before it are
-    // no longer covered by anything.
+    // With it, the anchor after the break is reported as covering, from the
+    // break's value; the ones before it are no longer covered by anything.
+    // The verdict is not a pass: the break's value is tied to nothing the
+    // verifier holds (decision 14).
     let l = vec![a1, a2, Entry::Note(Note::Break { observed: foreign }), a3];
     let r = replay(&l, &after, &[("witness", &w)]).unwrap();
     assert_eq!(r.breaks, 1);
     let f = &r.journals[0];
     assert_eq!((f.covered_through, f.lost_to_break), (Some(8), None));
-    assert!(r.pass());
+    assert!(!r.pass());
 
     // Break before the last anchor of the journal was taken: records 1..5
     // were anchored only before the break.
@@ -318,4 +320,29 @@ fn journal_rule() {
 
     // torn line as the last line: refused
     assert!(parse_journal(s.as_bytes()).is_err());
+}
+
+// Whoever holds the storage writes the break. Records 1..6 were honestly
+// anchored. The holder edits record 3, recomputes the chain, extends the
+// index with anchors for the forged heads and writes a ledger that starts
+// with a break naming the value before those extends (the real one). The
+// edited records must not come back as a pass (DDR-008 decision 14: a break
+// is a finding, never a pass).
+#[test]
+fn a_break_written_by_the_holder_does_not_pass_edited_records() {
+    let w = parse(&journal_bytes(6, None));
+    let honest = vec![anchor("witness", &w, 2), anchor("witness", &w, 4), anchor("witness", &w, 6)];
+    let real = tpm(&honest, false);
+    let forged = parse(&journal_bytes(6, Some(3)));
+    let (a4, a6) = (anchor("witness", &forged, 4), anchor("witness", &forged, 6));
+    let mut nv = real;
+    for e in [&a4, &a6] {
+        if let Entry::Anchor(a) = e {
+            nv = extend(&nv, &a.a);
+        }
+    }
+    let l = vec![Entry::Note(Note::Break { observed: real }), a4, a6];
+    let v = replay(&l, &nv, &[("witness", &forged)]).unwrap();
+    assert_eq!(v.breaks, 1);
+    assert!(!v.pass(), "edited records passed after a holder-written break: {:?}", v.journals[0]);
 }
