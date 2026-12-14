@@ -298,7 +298,9 @@ fn t14_foreign_extend_is_a_break() {
     let v = replay(&entries(&m), &t.nv.get(), &[("witness", &w)]).unwrap();
     assert_eq!(v.breaks, 1);
     assert_eq!(v.journals[0].covered_through, Some(8));
-    assert!(v.pass());
+    // covered from the break's value, which the verifier cannot tie to the
+    // TPM: a finding, never a pass (decision 14)
+    assert!(!v.pass());
     // at start too
     t.nv.set(extend(&t.nv.get(), &[0xEF; 32]));
     let (_, st) = Service::start(&t, &m).unwrap();

@@ -261,8 +261,19 @@ action that happened and left no trace.
     last break are reported as not covered, with the break as the reason,
     unless a receipt the verifier already holds, taken before the break,
     certified a value that covers them. A break is a finding, never a pass:
-    a `note` is the service's word, so a break written by whoever holds the
-    storage can only take proof away, not add it.
+    a `note` is the service's word, and whoever holds the storage can write
+    one too, re-anchor edited records after it and drop the anchors before
+    it. Coverage after a break is reported from the break's value, which the
+    verifier cannot tie to anything the TPM held before it, so a ledger with
+    a break never yields a passing verdict.
+
+    A device with a break returns to a verifiable state by closing the
+    period, not by repairing it: take a receipt, keep it with the ledger as
+    the record of the closed period, undefine the anchor index with the
+    owner authorization, define it again (`tactiq-anchor define`) and start
+    the service with a new, empty ledger. Records written from then on are
+    covered from the initial value and pass; the closed period stays a
+    finding. No command does this yet; it is done by hand.
 
 15. **A bucket's level is recomputed from the ledger, by the TPM clock.**
     Each `anchor` entry names the bucket its token came from (`gateway` or
@@ -410,8 +421,11 @@ run, and each made to fail first by weakening the verifier:
     of an edited journal: the edited records reported as not covered, not
     as covered.
 14. An extend made with tpm2-tools around the service: the next anchor
-    ledgers a break; anchors after it verify; records anchored only before
-    it reported as not covered, with the break as the reason.
+    ledgers a break; anchors after it are reported as covering from the
+    break's value; records anchored only before it reported as not covered,
+    with the break as the reason; the verdict is not a pass. A break written
+    into the ledger by hand, followed by anchors of edited records, is not
+    a pass either.
 15. The service restarted with the shared bucket empty, and the device
     restarted (swtpm `Shutdown` and `Startup`): the bucket is still empty
     after each.
