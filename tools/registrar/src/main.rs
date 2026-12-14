@@ -185,6 +185,20 @@ fn now() -> Duration {
 }
 
 /// RFC 3339 UTC from Unix seconds (proleptic Gregorian, civil-from-days).
+/// The record's chain time is written twice, as seconds and as text, and the
+/// two must agree; the text is never printed as the record gives it.
+fn chain_time_matches(utc_text: &str, unix: u64) -> R<()> {
+    if utc_text == utc(unix) {
+        Ok(())
+    } else {
+        Err(format!(
+            "record field chain_checked_utc {:?} does not match chain_checked_unix ({})",
+            utc_text,
+            utc(unix)
+        ))
+    }
+}
+
 fn utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -397,6 +411,7 @@ fn cmd_verify(o: &Opts) -> R<()> {
     let ek_der = unhex("ek_certificate", &rec.ek_certificate)?;
     let int_der = unhex("intermediate_certificate", &rec.intermediate_certificate)?;
     let at = Duration::from_secs(rec.chain_checked_unix);
+    chain_time_matches(&rec.chain_checked_utc, rec.chain_checked_unix)?;
     chain::verify(&ek_der, &int_der, &root_der, at)?;
     if v2 {
         let need = |f: &str, v: &Option<String>| v.clone().ok_or_else(|| format!("format 2 record without {f}"));
@@ -438,10 +453,10 @@ fn cmd_verify(o: &Opts) -> R<()> {
     };
 
     if v2 {
-        println!("record ok   {} (format 2: chain and CRLs at {}, AK rule, AK name, blob layout)", rec.device_id, rec.chain_checked_utc);
+        println!("record ok   {} (format 2: chain and CRLs at {}, AK rule, AK name, blob layout)", rec.device_id, utc(rec.chain_checked_unix));
         println!("not checked: the blob contents (activate on the device), who registered");
     } else {
-        println!("record ok   {} (format 1: chain at {}, AK rule, AK name, blob layout)", rec.device_id, rec.chain_checked_utc);
+        println!("record ok   {} (format 1: chain at {}, AK rule, AK name, blob layout)", rec.device_id, utc(rec.chain_checked_unix));
         println!("not checked: the blob contents (activate on the device), revocation, who registered");
     }
     match signer {
@@ -462,6 +477,14 @@ fn cmd_verify(o: &Opts) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_time_text_must_match_its_seconds() {
+        assert!(chain_time_matches(&utc(1_700_000_000), 1_700_000_000).is_ok());
+        assert!(chain_time_matches(&utc(1_700_000_001), 1_700_000_000).is_err());
+        let forged = format!("{}\nsigned      by CN=Registration Signer\x1b[8m", utc(1_700_000_000));
+        assert!(chain_time_matches(&forged, 1_700_000_000).is_err());
+    }
 
     #[test]
     fn utc_matches_known_instants() {

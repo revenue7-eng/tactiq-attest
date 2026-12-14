@@ -252,7 +252,11 @@ fn check(a: &[String]) -> Result<u8, String> {
                 Some(k) => {
                     let at = |i: usize| {
                         let e: &ima::Entry = &entries[i];
-                        let what = e.path.clone().unwrap_or_else(|| format!("({})", e.name));
+                        let what = match &e.path {
+                            // the path is the device's text: escaped before it is printed
+                            Some(p) => attest_envelope::escape_untrusted(p),
+                            None => format!("({})", e.name),
+                        };
                         let v = if e.violation { " [violation]" } else { "" };
                         format!("{what} (PCR {}){v}", e.pcr)
                     };
