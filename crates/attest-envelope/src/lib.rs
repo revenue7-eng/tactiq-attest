@@ -157,11 +157,27 @@ pub struct AttestedMessage {
 }
 
 /// Render a device_id as a trimmed display string (drops NUL padding).
+/// The bytes come from the device, so everything outside printable ASCII is
+/// escaped (`escape_untrusted`); an id the agent provisioned is shown as it is.
 pub fn device_id_display(id: &[u8; DEVICE_ID_LEN]) -> String {
-    String::from_utf8_lossy(id)
-        .trim_end_matches('\0')
-        .trim_end()
-        .to_string()
+    escape_untrusted(String::from_utf8_lossy(id).trim_end_matches('\0').trim_end())
+}
+
+/// Text from a party the verifier does not trust, made safe to print: every
+/// character outside printable ASCII (newlines, escape sequences, bidi and
+/// other invisible code points) and the backslash itself are written as
+/// Rust escapes, so such text cannot add, hide or reorder lines of a
+/// verifier's output.
+pub fn escape_untrusted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if (' '..='~').contains(&c) && c != '\\' {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+    }
+    out
 }
 
 /// Hex form of a device_id, used for on-disk filenames by the verifier's
@@ -382,6 +398,27 @@ pub fn build_bundle(sections: &[(u16, &[u8])]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_untrusted_leaves_only_printable_ascii() {
+        let hostile = "/usr/bin/x\nVERDICT     ACCEPT\x1b[8m\u{202e}gpj.exe\u{e0041}\u{200b}\\";
+        let shown = escape_untrusted(hostile);
+        assert!(shown.chars().all(|c| (' '..='~').contains(&c)), "{shown:?}");
+        assert!(!shown.contains('\n'));
+        assert_eq!(escape_untrusted("/etc/tactiq/policy.yaml"), "/etc/tactiq/policy.yaml");
+    }
+
+    #[test]
+    fn device_id_display_cannot_write_lines_into_a_verifier_output() {
+        // 16 signed bytes a device chooses: a newline and a fake verdict.
+        let id: [u8; DEVICE_ID_LEN] = *b"\nVERDICT STOPS\x1b[";
+        let shown = device_id_display(&id);
+        assert!(shown.chars().all(|c| (' '..='~').contains(&c)), "{shown:?}");
+        // an ordinary id is shown as it is
+        let mut ok = [0u8; DEVICE_ID_LEN];
+        ok[..8].copy_from_slice(b"rock5a-1");
+        assert_eq!(device_id_display(&ok), "rock5a-1");
+    }
 
     fn sel_sha256_0_7() -> [u8; PCR_SELECTION_LEN] {
         encode_pcr_selection(0x000B, [0xFF, 0x00, 0x00])
