@@ -96,10 +96,37 @@ pub enum Admission {
     Refuse(Vec<u8>),
 }
 
+/// The stop counter's value, taken only while the index at its handle is the
+/// one the service verified at start.
+///
+/// While the owner authorization is empty, the owner can delete the counter
+/// and define an ordinary index at the same handle with any contents, for
+/// example an earlier even epoch whose release is still on the device. The
+/// value alone would then let that release through again. The name covers
+/// the index type and attributes, so it is compared before and after the
+/// read. A counter defined again cannot go back to an earlier value, so only
+/// an ordinary index could carry one. Swapping the index between the two
+/// comparisons is still possible: only closing the owner authorization
+/// removes that, and this check does not replace it.
+fn read_counter_checked(tpm: &dyn StopTpm, ctx: &Ctx) -> R<u64> {
+    let same = |when: &str| -> R<()> {
+        let name = tpm.counter_name()?;
+        if name.as_slice() == ctx.stop_index_name {
+            Ok(())
+        } else {
+            Err(format!("the index at the stop counter's handle is not the one verified at start ({when} the read)"))
+        }
+    };
+    same("before")?;
+    let counter = tpm.read_counter()?;
+    same("after")?;
+    Ok(counter)
+}
+
 /// Decide one call. Any error is the caller's to turn into a refusal: the
 /// service never lets a call through because it could not read the state.
 pub fn admit(tpm: &dyn StopTpm, ctx: &Ctx, request_digest: [u8; 32]) -> R<Admission> {
-    let counter = tpm.read_counter()?;
+    let counter = read_counter_checked(tpm, ctx)?;
     match gate(&ctx.lift, counter)? {
         Gate::Open => Ok(Admission::Allow),
         Gate::Stopped | Gate::Unreleased(_) => {
@@ -120,7 +147,7 @@ pub fn status(tpm: &dyn StopTpm, ctx: &Ctx, nonce: &[u8]) -> R<Vec<u8>> {
     if !nonce.is_empty() {
         check_nonce(nonce)?;
     }
-    let counter = tpm.read_counter()?;
+    let counter = read_counter_checked(tpm, ctx)?;
     let rec = StopRecord {
         kind: Kind::Status,
         state: gate(&ctx.lift, counter)?.state(),
@@ -333,6 +360,25 @@ mod tests {
         assert_eq!(state_of(1), State::Stopped);
         assert_eq!(state_of(2), State::Running);
         assert_eq!(state_of(u64::MAX), State::Stopped);
+    }
+
+    #[test]
+    fn a_redefined_ordinary_index_does_not_replay_an_old_release() {
+        // The operator released epoch 4, then tripped to 5. While the owner
+        // authorization is empty, a local process deletes the counter,
+        // defines an ordinary index at the same handle and writes 4 into it.
+        // The release for 4 is still on the device.
+        let t = Fake::at(4);
+        t.redefined.set(true);
+        let got = admit(&t, &released(4), [0; 32]);
+        assert!(!matches!(got, Ok(Admission::Allow)), "a call passed on a redefined index: {got:?}");
+    }
+
+    #[test]
+    fn status_on_a_redefined_index_is_an_error_not_a_running_answer() {
+        let t = Fake::at(4);
+        t.redefined.set(true);
+        assert!(status(&t, &released(4), &[]).is_err());
     }
 
     #[test]
