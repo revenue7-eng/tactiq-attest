@@ -97,7 +97,10 @@ You need Rust, OpenSSL and tpm2-tools (for the release script only).
    VERDICT     STOPPED
    ```
 
-   Exit 0 is stopped, 2 running, 1 refused.
+   Exit 0 is stopped on the TPM's counter in an answer to this nonce; 3 is
+   stopped on the stop service's word (even counter, no release found); 4 is
+   stopped without a nonce (a 403 body, which proves what was said, not
+   when); 2 running; 1 refused. Only 0 is the claim this sample makes.
 
 4. The check must be able to fail. Each of these gives `VERDICT REFUSED`:
    another nonce (`--nonce $(tools/stop-verify/target/release/tactiq-stop-verify nonce)`),
