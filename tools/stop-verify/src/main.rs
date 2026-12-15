@@ -28,8 +28,14 @@
 //! Ask the second only after the first receipt is back: then the second
 //! answer was made after the first was checked, whatever the device claims.
 //!
-//! Exit status: 0 verified and stopped (`interval`: the stop held), 2 verified
-//! and running, 1 refused.
+//! Exit status of `check`: 0 only for a stop on the TPM's word (odd counter)
+//! in an answer to the verifier's nonce. 3: stopped on the stop service's word
+//! (even counter, no valid operator release found), answering the nonce: the
+//! service would let calls through once a release appears, without the counter
+//! moving. 4: stopped, but no nonce (a 403 body): it proves what was said, not
+//! when, so an old body passes as well as a new one. 2 verified and running,
+//! 1 refused. A script that tests for 0 accepts only the strongest claim.
+//! `interval`: 0 the stop held, 1 refused.
 
 use std::fs;
 use std::process::ExitCode;
@@ -161,24 +167,37 @@ fn check(a: &[String]) -> Result<u8, String> {
     let parity = if f.stop_epoch % 2 == 1 { "odd" } else { "even" };
     println!("counter     {} ({parity}), read and signed by the TPM", f.stop_epoch);
     println!("policy      sha256 {}", hex(&f.policy_digest));
-    let (verdict, code) = match f.basis() {
+    let basis = f.basis();
+    match basis {
         StopBasis::Counter => {
-            println!("basis       the counter is odd, as the TPM read it; in the build named above every call is refused at an odd counter");
-            ("STOPPED", 0)
+            println!("basis       the counter is odd, as the TPM read it; in the build named above every call is refused at an odd counter")
         }
         StopBasis::NoRelease => {
             println!("basis       even counter, the stop service found no valid operator release for it");
-            ("STOPPED", 0)
+            println!("            (the service's finding, not the TPM's: a release for this counter would let calls through)");
         }
         StopBasis::Running => {
             println!("basis       even counter, the stop service found the operator's release for it");
             println!("            (the release itself is not in the receipt and was not checked here)");
-            ("RUNNING", 2)
         }
-    };
-    let fresh = if f.fresh { "" } else { ", not fresh" };
-    println!("VERDICT     {verdict}{fresh}");
+    }
+    let (verdict, code) = verdict(basis, f.fresh);
+    println!("VERDICT     {verdict}");
     Ok(code)
+}
+
+/// The verdict line and exit status of `check`. Only a stop the TPM's counter
+/// says, in an answer to the verifier's nonce, exits 0; a weaker stop exits
+/// non-zero, so a script testing for 0 cannot take it for the strong one.
+fn verdict(basis: StopBasis, fresh: bool) -> (&'static str, u8) {
+    match (basis, fresh) {
+        (StopBasis::Running, true) => ("RUNNING", 2),
+        (StopBasis::Running, false) => ("RUNNING, not fresh", 2),
+        (StopBasis::Counter, true) => ("STOPPED", 0),
+        (StopBasis::NoRelease, true) => ("STOPPED, on the stop service's word", 3),
+        (StopBasis::Counter, false) => ("STOPPED, not fresh", 4),
+        (StopBasis::NoRelease, false) => ("STOPPED, on the stop service's word, not fresh", 4),
+    }
 }
 
 fn interval(a: &[String]) -> Result<u8, String> {
@@ -329,6 +348,53 @@ mod tests {
         let (a, _) = reference_composite(&d, Some("A")).unwrap();
         let (b, _) = reference_composite(&d, Some("B")).unwrap();
         assert_ne!(a, b);
+    }
+
+    /// `check` on the real swtpm receipts of attest-appraise (device
+    /// `TACTIQ-SWTPM-01`, PCRs 0, 1 and 8 at zero, nonces as in
+    /// `tests/stop_receipt_swtpm.rs`). Before this change all three stopped
+    /// receipts exited 0.
+    fn run_check(receipt: &str, nonce: Option<&str>) -> u8 {
+        let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/attest-appraise/tests/fixtures/stop/");
+        let pcr = std::env::temp_dir().join(format!("stop-verify-pcr-{}-{receipt}.json", std::process::id()));
+        fs::write(&pcr, doc(&format!("\"{ZERO}\""))).unwrap();
+        let mut a: Vec<String> = vec![
+            format!("{fx}{receipt}"),
+            "--ak".into(),
+            format!("{fx}ak.pub"),
+            "--device".into(),
+            "TACTIQ-SWTPM-01".into(),
+            "--pcr-ref".into(),
+            pcr.to_string_lossy().into_owned(),
+        ];
+        match nonce {
+            Some(n) => a.extend(["--nonce".into(), n.into()]),
+            None => a.push("--no-nonce".into()),
+        }
+        let code = check(&a).unwrap();
+        fs::remove_file(&pcr).ok();
+        code
+    }
+
+    const N1: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const N2: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+
+    #[test]
+    fn only_a_fresh_stop_on_the_counter_exits_0() {
+        assert_eq!(run_check("odd-stopped.tqsr", Some(N1)), 0);
+        assert_eq!(run_check("even-norelease.tqsr", Some(N2)), 3);
+        assert_eq!(run_check("refusal.tqsr", None), 4);
+        assert_eq!(run_check("even-running.tqsr", Some(N2)), 2);
+    }
+
+    #[test]
+    fn every_weaker_stop_exits_non_zero() {
+        for b in [StopBasis::Counter, StopBasis::NoRelease, StopBasis::Running] {
+            for fresh in [true, false] {
+                let (_, code) = verdict(b, fresh);
+                assert_eq!(code == 0, b == StopBasis::Counter && fresh, "{b:?} fresh={fresh}");
+            }
+        }
     }
 
     #[test]
