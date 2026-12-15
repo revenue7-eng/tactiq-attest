@@ -1,5 +1,5 @@
 //! Just enough HTTP/1.1 for agentgateway's `extAuthz` in `http` mode, on
-//! loopback, with std only.
+//! the service's Unix socket, with std only.
 //!
 //! The gateway treats a 2xx answer as allow, and any other answer, or no
 //! answer, as deny (`failureMode: deny`, the default). It hands a 403 body to
@@ -14,8 +14,24 @@
 //! also serialises TPM access inside the service.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
+
+/// A connection the service reads one request from and answers: the Unix
+/// stream in service, either end of a pair in tests.
+pub trait Conn: Read + Write {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl Conn for UnixStream {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_read_timeout(self, d)
+    }
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_write_timeout(self, d)
+    }
+}
 
 /// Whole-request deadline, not a per-read timeout: a client that sends one
 /// byte at a time cannot hold the (single) connection slot past this.
@@ -107,7 +123,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 /// Read one request from the stream, within `REQUEST_DEADLINE` in total.
 /// Bytes after the request are refused: the service answers one request per
 /// connection and does not guess what a second one was meant to be.
-pub fn read_request(s: &mut TcpStream) -> Result<Request, String> {
+pub fn read_request(s: &mut impl Conn) -> Result<Request, String> {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     s.set_write_timeout(Some(WRITE_TIMEOUT)).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
@@ -136,7 +152,7 @@ pub fn read_request(s: &mut TcpStream) -> Result<Request, String> {
 }
 
 /// Write a complete response and close.
-pub fn respond(s: &mut TcpStream, code: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+pub fn respond(s: &mut impl Conn, code: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
