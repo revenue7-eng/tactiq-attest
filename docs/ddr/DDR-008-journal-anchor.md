@@ -237,6 +237,20 @@ action that happened and left no trace.
     every action the gateway began, and a journal that lost one fails to
     verify.
 
+    No answer is a failure too. The gateway waits for the seal no longer
+    than a deadline in its own configuration; a connection that is accepted
+    and then stays silent past it is treated as a refusal, the write is not
+    made, and the gateway appends `call_refused` with the reason `anchor
+    timeout`. A client without a deadline would hang on a silent service,
+    which is neither closed nor open. The deadline is set from the latency
+    of a seal measured on the board (one extend and the ledger write); until
+    that measurement exists there is no default, and a gateway with no
+    deadline configured does not start. The service may still finish the
+    extend after the gateway has given up, so the journal then holds a sealed
+    `call_started` followed by `call_refused` for the same call, and at its
+    next start the gateway reports that call as refused, not as outcome
+    unknown, because no bus write follows a refusal.
+
 13. **Order of writes to storage.** A journal line is durable (written and
     `fsync`ed) before its head is handed to the service; a ledger entry is
     durable before its extend; the gateway writes to the bus only after the
@@ -438,6 +452,12 @@ run, and each made to fail first by weakening the verifier:
 18. A ledger entry written and the extend not done, then the service
     started again: the extend is finished, no break is written, and the
     verifier sees the whole ledger.
+19. A service that accepts the gateway's connection and does not answer:
+    past the configured deadline the bus write is refused, nothing reaches
+    the bus, `call_refused` with `anchor timeout` is in the journal. The
+    same with the seal made after the deadline: at the next start the
+    gateway reports the call as refused, not as outcome unknown. A gateway with no deadline
+    configured does not start.
 
 Decision 13 (order of writes) is checked in the service by test 18 and by
 a test whose extend is done but reported failed; that the writer `fsync`s
@@ -465,4 +485,6 @@ requests that added them).
 | 9, 10, 14, 15, 16, 17 | `tests/anchor-tpm/run.sh` (CI job `anchor-tpm`) | the service on swtpm, through its socket |
 
 Not yet: test 6 and the writers' halves of 10 and 12 (the witness and the
-gateway, tactiq-edge); the bench board; the SELinux assertion.
+gateway, tactiq-edge); test 19, which is the gateway's alone, and the board
+measurement its deadline is set from; the bench board; the SELinux
+assertion.
