@@ -122,7 +122,7 @@ binds:
   listeners:
   - policies:
       extAuthz:
-        host: 127.0.0.1:49318
+        host: unix:/run/tactiq-stop-authz.sock
         protocol:
           http:
             path: null
@@ -136,7 +136,7 @@ binds:
     routes:
     - backends: []
 "#;
-    const L: &str = "127.0.0.1:49318";
+    const L: &str = "unix:/run/tactiq-stop-authz.sock";
 
     #[test]
     fn a_complete_config_passes() {
@@ -147,7 +147,9 @@ binds:
     fn each_missing_weak_or_ambiguous_setting_is_refused() {
         let cases = [
             ("extAuthz:", "noAuthz:"),
-            ("host: 127.0.0.1:49318", "host: 127.0.0.1:49999"),
+            ("host: unix:/run/tactiq-stop-authz.sock", "host: unix:/tmp/tactiq-stop-authz.sock"),
+            // The old TCP target: any local process could bind it first.
+            ("host: unix:/run/tactiq-stop-authz.sock", "host: 127.0.0.1:49318"),
             ("failureMode: deny", "failureMode: allow"),
             ("failureMode: deny", "failureMode: \"allow\""),
             ("failureMode: deny", "failureMode:\t'allow'"),
@@ -169,7 +171,7 @@ binds:
 
     #[test]
     fn duplicates_and_inline_maps_are_refused() {
-        let twice = format!("{GOOD}\n- port: 1\n  listeners:\n  - policies:\n      extAuthz:\n        host: 127.0.0.1:49318\n");
+        let twice = format!("{GOOD}\n- port: 1\n  listeners:\n  - policies:\n      extAuthz:\n        host: unix:/run/tactiq-stop-authz.sock\n");
         assert!(check_gateway_config(&twice, L).is_err());
         let other_host = GOOD.replace("    - backends: []", "    - backends:\n      - host: 10.0.0.1:80");
         assert!(check_gateway_config(&other_host, L).is_err(), "a second host entry is ambiguous");

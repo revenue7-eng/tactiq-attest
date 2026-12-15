@@ -7,7 +7,7 @@
 //! bound to the stop record, which the service checks before handing it out.
 //!
 //! Commands
-//!   serve                          answer the gateway on 127.0.0.1:49318
+//!   serve                          answer the gateway on the Unix socket systemd hands over
 //!   status [nonce-hex]             write a signed status receipt to standard output
 //!                                  (nonce 32..128 hex chars); the state goes to stderr
 //!   trip                           stop the agent (idempotent), then confirm through the service
@@ -18,6 +18,14 @@
 //! Paths, the index and the listener are fixed in the binary, not taken from
 //! the environment, so the service and the operator commands cannot end up
 //! looking at different counters or different locks.
+//!
+//! The listener is a Unix socket that systemd creates from
+//! `tactiq-stop.socket` before any service starts and hands to `serve`
+//! (`LISTEN_FDS`). The service never binds it itself: a socket that a process
+//! binds can be taken first by another process, and whoever holds it answers
+//! the gateway. It was TCP 127.0.0.1:49318, which any local process could bind
+//! before the service did (audit of 24395dd, medium). `serve` refuses to run
+//! without a handed-over socket at the fixed path.
 //!
 //! Lifting a stop takes the operator's release: a record naming this device
 //! and the epoch the counter moves to, signed with the operator's key, whose
@@ -49,8 +57,9 @@ mod release;
 
 use std::fs::{self, File};
 use std::io::{IsTerminal, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,7 +70,12 @@ use crate::core::{Admission, Ctx, Gate, Lift, Transition, TransitionError};
 use crate::port::{Real, ReleaseFiles, StopTpm};
 use crate::release::OperatorKey;
 
-const LISTEN: &str = "127.0.0.1:49318";
+/// The socket systemd creates (`tactiq-stop.socket`) and the gateway asks.
+const LISTEN: &str = "/run/tactiq-stop-authz.sock";
+/// The same socket as the gateway config names it (`extAuthz.host`).
+const GATEWAY_HOST: &str = "unix:/run/tactiq-stop-authz.sock";
+/// The first descriptor systemd passes (`SD_LISTEN_FDS_START`).
+const LISTEN_FDS_START: i32 = 3;
 const KEYS_DIR: &str = "/data/tactiq/keys";
 const WORK_DIR: &str = "/run/tactiq-stop";
 /// Boot measurements: bootloader (0), the signed device tree with the kernel
@@ -194,7 +208,7 @@ impl Owned {
         // cannot change under a running service without a reboot into
         // another measured build.
         let text = fs::read(POLICY).map_err(|e| format!("read {POLICY}: {e}"))?;
-        config::check_gateway_config(&String::from_utf8_lossy(&text), LISTEN)?;
+        config::check_gateway_config(&String::from_utf8_lossy(&text), GATEWAY_HOST)?;
         Ok(Owned {
             operator_key,
             device_id,
@@ -223,7 +237,7 @@ fn serve() -> Result<(), String> {
     let scratch = Scratch::new(&work)?;
     let owned = Owned::load(&scratch.0)?;
     let tpm = Real { scratch: &scratch.0 };
-    let l = TcpListener::bind(LISTEN).map_err(|e| format!("bind {LISTEN}: {e}"))?;
+    let l = activated_listener()?;
     let at = tpm.read_counter()?;
     match core::gate(&owned.ctx().lift, at)? {
         Gate::Open => eprintln!("tactiq-stop: serving on {LISTEN}, counter {at}, Running (operator release valid)"),
@@ -240,9 +254,59 @@ fn serve() -> Result<(), String> {
     Ok(())
 }
 
+/// The socket systemd handed over. Only one descriptor, only for this
+/// process, only a Unix socket bound at `LISTEN`; anything else is refused,
+/// and the service does not fall back to binding one itself.
+fn activated_listener() -> Result<UnixListener, String> {
+    check_activation(
+        std::env::var("LISTEN_PID").ok().as_deref(),
+        std::env::var("LISTEN_FDS").ok().as_deref(),
+        std::process::id(),
+    )?;
+    // Not for the tpm2-tools children this process runs.
+    std::env::remove_var("LISTEN_PID");
+    std::env::remove_var("LISTEN_FDS");
+    std::env::remove_var("LISTEN_FDNAMES");
+    // SAFETY: check_activation established that systemd passed exactly one
+    // descriptor, at LISTEN_FDS_START, to this process; nothing in this
+    // process has opened, used or closed it before this point.
+    let fd = unsafe { OwnedFd::from_raw_fd(LISTEN_FDS_START) };
+    let passed = UnixListener::from(fd);
+    // systemd passes the socket without close-on-exec; the clone has it, and
+    // dropping `passed` closes descriptor 3, so tpm2-tools never inherits the
+    // listener.
+    let l = passed.try_clone().map_err(|e| format!("socket from systemd: {e}"))?;
+    drop(passed);
+    let addr = l.local_addr().map_err(|e| format!("socket from systemd is not a Unix socket: {e}"))?;
+    check_listen_path(addr.as_pathname())?;
+    Ok(l)
+}
+
+fn check_activation(listen_pid: Option<&str>, listen_fds: Option<&str>, pid: u32) -> Result<(), String> {
+    const HOW: &str = "serve takes its socket from systemd (tactiq-stop.socket) and never binds one itself";
+    match listen_pid.map(str::parse::<u32>) {
+        Some(Ok(p)) if p == pid => {}
+        Some(_) => return Err(format!("LISTEN_PID is not this process; {HOW}")),
+        None => return Err(format!("no socket was handed over (LISTEN_PID unset); {HOW}")),
+    }
+    match listen_fds {
+        Some("1") => Ok(()),
+        Some(n) => Err(format!("LISTEN_FDS is {n:?}, want exactly 1; {HOW}")),
+        None => Err(format!("LISTEN_FDS unset; {HOW}")),
+    }
+}
+
+fn check_listen_path(p: Option<&Path>) -> Result<(), String> {
+    match p {
+        Some(p) if p == Path::new(LISTEN) => Ok(()),
+        Some(p) => Err(format!("socket from systemd is bound at {}, want {LISTEN}", p.display())),
+        None => Err(format!("socket from systemd is not bound to a path, want {LISTEN}")),
+    }
+}
+
 /// One gateway question, one answer. Every path that is not a clean
 /// "running" ends in a non-2xx response, which the gateway treats as deny.
-fn handle(s: &mut TcpStream, tpm: &dyn StopTpm, ctx: &Ctx) {
+fn handle(s: &mut impl http::Conn, tpm: &dyn StopTpm, ctx: &Ctx) {
     let (code, ctype, body) = match http::read_request(s) {
         Err(e) => (400, "text/plain", e.into_bytes()),
         Ok(req) => {
@@ -387,7 +451,7 @@ fn describe_failure(e: &TransitionError) -> String {
 /// Ask the running service what it now answers. The counter is the truth,
 /// but this catches a service that is not looking at it.
 fn confirm_through_service(want: State) -> Result<(), String> {
-    let mut s = match TcpStream::connect(LISTEN) {
+    let mut s = match UnixStream::connect(LISTEN) {
         Ok(s) => s,
         Err(_) => {
             println!(
@@ -461,7 +525,7 @@ fn define(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    //! The loop as the gateway sees it: a real loopback socket, the fake TPM.
+    //! The loop as the gateway sees it: a real Unix stream, the fake TPM.
 
     use super::*;
     use crate::port::fake::{Fake, FakeRelease, INDEX_NAME};
@@ -472,17 +536,14 @@ mod tests {
 
     fn ask_with(tpm: &Fake, rel: &FakeRelease, raw: &[u8]) -> (u16, Vec<u8>) {
         let key = crate::release::testkey::key();
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
+        let (mut s, mut c) = UnixStream::pair().unwrap();
         let raw = raw.to_vec();
         let client = std::thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
             c.write_all(&raw).unwrap();
             let mut out = Vec::new();
             c.read_to_end(&mut out).unwrap();
             out
         });
-        let (mut s, _) = l.accept().unwrap();
         let ctx = Ctx {
             lift: Lift { device_id: "device-A", operator_key: &key, release: rel },
             device_id: "device-A",
@@ -560,13 +621,29 @@ mod tests {
 
     #[test]
     fn a_silent_client_is_dropped_within_the_deadline() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let _c = TcpStream::connect(addr).unwrap();
-        let (mut s, _) = l.accept().unwrap();
+        let (mut s, _c) = UnixStream::pair().unwrap();
         let t0 = std::time::Instant::now();
         assert!(http::read_request(&mut s).is_err());
         assert!(t0.elapsed() < http::REQUEST_DEADLINE + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn serve_takes_only_one_socket_handed_to_this_process() {
+        assert!(check_activation(Some("42"), Some("1"), 42).is_ok());
+        assert!(check_activation(None, None, 42).is_err(), "started by hand: no socket, no bind");
+        assert!(check_activation(Some("41"), Some("1"), 42).is_err(), "inherited from another process");
+        assert!(check_activation(Some("x"), Some("1"), 42).is_err());
+        assert!(check_activation(Some("42"), Some("2"), 42).is_err());
+        assert!(check_activation(Some("42"), Some("0"), 42).is_err());
+        assert!(check_activation(Some("42"), None, 42).is_err());
+    }
+
+    #[test]
+    fn serve_takes_the_socket_only_at_the_fixed_path() {
+        assert!(check_listen_path(Some(Path::new(LISTEN))).is_ok());
+        assert!(check_listen_path(Some(Path::new("/tmp/tactiq-stop-authz.sock"))).is_err());
+        assert!(check_listen_path(None).is_err(), "an unnamed socket");
+        assert_eq!(GATEWAY_HOST, format!("unix:{LISTEN}"));
     }
 
     #[test]
