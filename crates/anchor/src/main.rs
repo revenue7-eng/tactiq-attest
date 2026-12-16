@@ -2,7 +2,7 @@
 //!
 //! A separate service beside tactiq-stop, not a mode of it (decision 6): the
 //! stop service must fail closed and the gateway depends on it; a fault here
-//! must not reach it. This service holds the anchor index (`0x01500018`)
+//! must not reach it. This service holds the anchor index (`0x0150001A`)
 //! and the gateway epoch counter (`0x01500019`); journal writers hold
 //! neither and reach it over a local socket.
 //!

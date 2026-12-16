@@ -44,11 +44,31 @@ action that happened and left no trace.
 ## Decisions
 
 1. **One extend index holds the head of every anchored journal.** An NV
-   index of type extend (`TPM_NT_EXTEND`, SHA-256), at `0x01500018`, with
-   `authwrite` and `authread`, an empty index authorization, not `orderly`.
+   index of type extend (`TPM_NT_EXTEND`, SHA-256), at `0x0150001A`, with
+   `authwrite`, `authread` and `no_da`, an empty index authorization, not
+   `orderly`.
    The owner defines it at provisioning while the owner secret is present;
    only the owner secret can undefine it. No edit of the storage, no root
    process and no reboot resets its value.
+
+   `no_da`, because the authorization is empty and there is nothing to
+   guess. Without it a use of the index followed by a power cut counts as a
+   failed try, and a TPM in dictionary-attack lockout refuses the extend.
+
+   The first version of this record put the index at `0x01500018`. That
+   handle belongs to the rollback floor of the tactiq-os bootloader, defined
+   under the platform hierarchy: with the floor in place the anchor index
+   could not be defined, and with the anchor index defined first the
+   bootloader would refuse to boot. No device had the anchor index. Handles
+   in use:
+
+   | NV index | what | defined by |
+   |---|---|---|
+   | `0x01500016` | the agent's epoch counter (DDR-006) | owner |
+   | `0x01500017` | the stop counter | owner |
+   | `0x01500018` | the rollback floor | the bootloader, platform |
+   | `0x01500019` | the gateway's epoch counter (decision 11) | owner |
+   | `0x0150001A` | the anchor index | owner |
 
 2. **What is extended.** For journal `J` (a short ASCII name: `witness`,
    `gateway`, `memory`), up to record `seq` whose line hashes to `head`, in
@@ -222,7 +242,8 @@ action that happened and left no trace.
     executed after it; the operator approves again. This is the rule already
     written for the gateway: after a restart the permitting conditions are
     checked anew, and an agent's interrupted work is not resumed. The counter
-    follows DDR-006: counter type, not `orderly`, refused otherwise.
+    follows DDR-006: counter type, not `orderly`, refused otherwise; with
+    `no_da`, as the anchor index.
 
 12. **A bus write is sealed before it is made, or not made.** Before writing
     to a process the gateway appends `call_started` to its journal and has
@@ -483,6 +504,7 @@ requests that added them).
 | 4, 13, 14 | `crates/attest-anchor/src/tests.rs` | a computed value |
 | 7, 9, 10, 12, 14 to 18 | `crates/anchor/src/tests.rs` | the service on a fake TPM |
 | 9, 10, 14, 15, 16, 17 | `tests/anchor-tpm/run.sh` (CI job `anchor-tpm`) | the service on swtpm, through its socket |
+| decision 1: beside the bootloader's floor index; a seal in lockout | the same script | the service on swtpm |
 
 Not yet: test 6 and the writers' halves of 10 and 12 (the witness and the
 gateway, tactiq-edge); test 19, which is the gateway's alone, and the board
