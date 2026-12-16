@@ -18,7 +18,7 @@ usage:
 import hashlib, os, struct, subprocess, sys, tempfile
 
 AK = os.environ.get("TACTIQ_AK_HANDLE", "0x81010100")
-ANCHOR = "0x1500018"
+ANCHOR = "0x150001a"
 SPEC = "sha256:0,1,8"
 DEVICE = b"TACTIQ-SWTPM-01"
 

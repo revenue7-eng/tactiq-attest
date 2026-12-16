@@ -828,17 +828,26 @@ pub fn quote_qualified(qd: &[u8], spec: &str, attest: &Path, sig: &Path) -> R<()
 // anchor service's buckets. The service holds these; no other caller does.
 // ---------------------------------------------------------------------------
 
+/// The FIT rollback floor of the tactiq-os bootloader, defined under the
+/// platform hierarchy before this code runs. Not ours: no index here may use
+/// this handle (DDR-008 decision 1).
+pub const BOOTLOADER_FLOOR_NV: &str = "0x1500018";
 /// The anchor index (DDR-008 decision 1).
-pub const ANCHOR_NV_INDEX: &str = "0x1500018";
+pub const ANCHOR_NV_INDEX: &str = "0x150001a";
 /// The gateway epoch counter (DDR-008 decision 11).
 pub const GATEWAY_EPOCH_NV: &str = "0x1500019";
 
 const TPM_NT_EXTEND: u32 = 0x4 << 4;
-/// Extend, authwrite, authread; not orderly. Written is added by the TPM.
-pub const ANCHOR_NV_ATTRIBUTES: u32 = TPM_NT_EXTEND | TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD;
-const ANCHOR_NV_ATTRIBUTES_ARG: &str = "nt=extend|authread|authwrite";
-/// The epoch counter has the stop counter's definition.
-pub const GATEWAY_EPOCH_NV_ATTRIBUTES: u32 = COUNTER_NV_ATTRIBUTES;
+const TPMA_NV_NO_DA: u32 = 1 << 25;
+/// Extend, authwrite, authread, no_da; not orderly. Written is added by the
+/// TPM. `no_da`: the auth is empty, so there is nothing to guess, and without
+/// it a use followed by a power cut counts as a failed try and a TPM in
+/// dictionary-attack lockout refuses the seal.
+pub const ANCHOR_NV_ATTRIBUTES: u32 = TPM_NT_EXTEND | TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD | TPMA_NV_NO_DA;
+const ANCHOR_NV_ATTRIBUTES_ARG: &str = "nt=extend|authread|authwrite|no_da";
+/// The stop counter's definition plus `no_da`, for the same reason.
+pub const GATEWAY_EPOCH_NV_ATTRIBUTES: u32 = COUNTER_NV_ATTRIBUTES | TPMA_NV_NO_DA;
+const GATEWAY_EPOCH_NV_ATTRIBUTES_ARG: &str = "nt=counter|authread|authwrite|no_da";
 
 /// Attribute word of an NV index as the TPM reports it.
 pub fn nv_attributes(index: &str) -> R<u32> {
@@ -876,10 +885,10 @@ pub fn anchor_nv_define() -> R<()> {
     Ok(())
 }
 
-/// Define the gateway epoch counter, the way the stop counter is defined,
-/// and give it its first increment so it can be read.
+/// Define the gateway epoch counter, the way the stop counter is defined
+/// but with `no_da`, and give it its first increment so it can be read.
 pub fn gateway_epoch_nv_define() -> R<()> {
-    run_owner(&["tpm2_nvdefine", GATEWAY_EPOCH_NV, "-C", "o", "-a", COUNTER_NV_ATTRIBUTES_ARG])?;
+    run_owner(&["tpm2_nvdefine", GATEWAY_EPOCH_NV, "-C", "o", "-a", GATEWAY_EPOCH_NV_ATTRIBUTES_ARG])?;
     run(&["tpm2_nvincrement", GATEWAY_EPOCH_NV, "-C", GATEWAY_EPOCH_NV])?;
     Ok(())
 }
@@ -978,8 +987,16 @@ mod anchor_tests {
     #[test]
     fn anchor_attributes_word() {
         // The same word attest-anchor computes its index name from.
-        assert_eq!(ANCHOR_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2004_0044);
-        assert_eq!(GATEWAY_EPOCH_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2004_0014);
+        assert_eq!(ANCHOR_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2204_0044);
+        assert_eq!(GATEWAY_EPOCH_NV_ATTRIBUTES | TPMA_NV_WRITTEN, 0x2204_0014);
+    }
+
+    #[test]
+    fn every_index_has_its_own_handle() {
+        let all = [DEFAULT_NV_COUNTER, STOP_NV_COUNTER, BOOTLOADER_FLOOR_NV, GATEWAY_EPOCH_NV, ANCHOR_NV_INDEX];
+        let handles: std::collections::BTreeSet<u32> =
+            all.iter().map(|h| u32::from_str_radix(&h[2..], 16).unwrap()).collect();
+        assert_eq!(handles.len(), all.len(), "{all:?}");
     }
 
     #[test]
@@ -992,12 +1009,14 @@ mod anchor_tests {
 
     #[test]
     fn exact_attributes() {
-        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2004_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
-        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x0004_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2204_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x0204_0044, ANCHOR_NV_ATTRIBUTES).is_ok());
+        // no_da (bit 25) missing: refused
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2004_0044, ANCHOR_NV_ATTRIBUTES).is_err());
         // orderly (bit 26) added: refused
-        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2404_0044, ANCHOR_NV_ATTRIBUTES).is_err());
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2604_0044, ANCHOR_NV_ATTRIBUTES).is_err());
         // a counter where an extend index is expected: refused
-        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2004_0014, ANCHOR_NV_ATTRIBUTES).is_err());
+        assert!(check_exact_attributes(ANCHOR_NV_INDEX, 0x2204_0014, ANCHOR_NV_ATTRIBUTES).is_err());
     }
 }
 

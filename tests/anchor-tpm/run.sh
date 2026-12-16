@@ -58,7 +58,7 @@ ask() {
 # Read to a file, then decode: a tool killed mid-command (by a broken pipe)
 # leaves its session in a TPM without a resource manager.
 hexof()   { od -An -v -tx1 "$1" | tr -d ' \n'; }
-nv()      { tpm2_nvread 0x1500018 -C 0x1500018 --size 32 -o "$tmp/nv.bin" > /dev/null && hexof "$tmp/nv.bin"; }
+nv()      { tpm2_nvread 0x150001a -C 0x150001a --size 32 -o "$tmp/nv.bin" > /dev/null && hexof "$tmp/nv.bin"; }
 counter() { tpm2_nvread 0x1500019 -C 0x1500019 --size 8 -o "$tmp/c.bin" > /dev/null && python3 -I -c 'import sys; print(int.from_bytes(open(sys.argv[1],"rb").read(),"big"))' "$tmp/c.bin"; }
 # DDR-008 decision 2, again: A, then NV = SHA-256(NV || A).
 extend_like_ddr() {
@@ -84,10 +84,15 @@ serve_start() {
 serve_stop() { kill "$srv"; wait "$srv" 2> /dev/null; srv=; }
 serve_once() { timeout 10 "$bin" serve 2>&1 > /dev/null | tail -n 1; }
 
-echo "== define"
+echo "== define, on a TPM where U-Boot already holds its rollback floor"
+# The floor index as the tactiq-os bootloader defines it, at the handle it
+# uses (patch 0010-boot-fit-refuse-a-configuration-below-a-rollback-flo).
+floor() { tpm2_nvreadpublic 0x1500018 | sed -n '/attributes:/,/value:/s/.*value: //p'; }
+tpm2_nvdefine 0x1500018 -C p -s 8 -a "nt=bits|ppwrite|ppread|authread|platformcreate" > /dev/null || exit 2
 "$bin" define > /dev/null || { echo "define failed"; exit 2; }
-attrs=$(tpm2_nvreadpublic 0x1500018 | sed -n '/attributes:/,/value:/s/.*value: //p')
-expect "anchor index defined, not yet written"   "0x40044" "$attrs"
+expect "the bootloader's floor index is untouched" "0x40050021" "$(floor)"
+attrs=$(tpm2_nvreadpublic 0x150001a | sed -n '/attributes:/,/value:/s/.*value: //p')
+expect "anchor index defined, not yet written"   "0x2040044" "$attrs"
 expect "check on an empty ledger"                "ledger expects   $ZERO" "$("$bin" check | grep 'ledger expects')"
 
 echo "== through the socket"
@@ -127,7 +132,7 @@ want=$(nv)
 
 echo "== an extend made around the service"
 python3 -I -c 'import sys; open(sys.argv[2],"wb").write(bytes.fromhex(sys.argv[1]))' "$(h foreign)" "$tmp/foreign.bin"
-tpm2_nvextend 0x1500018 -C 0x1500018 -i "$tmp/foreign.bin" || exit 2
+tpm2_nvextend 0x150001a -C 0x150001a -i "$tmp/foreign.bin" || exit 2
 foreign=$(nv)
 cp "$tmp/data/ledger" "$tmp/ledger.before"
 has    "check, beside serve, sees it"            "holds $foreign, which the ledger does not give" "$("$bin" check | grep '^index  ')"
@@ -147,11 +152,27 @@ expect "and nothing was extended"                "$before" "$(nv)"
 expect "the bucket running empty is in the ledger once" "1" "$(grep -c '^note empty gateway' "$tmp/data/ledger")"
 serve_stop
 
+echo "== the TPM in dictionary-attack lockout"
+# One wrong password on an index that counts, then the limit lowered to 1.
+tpm2_nvdefine 0x15000f0 -C o -s 8 -a "authread|authwrite" -p right > /dev/null || exit 2
+tpm2_nvwrite 0x15000f0 -C 0x15000f0 -P right -i /dev/zero > /dev/null 2>&1
+tpm2_nvread 0x15000f0 -C 0x15000f0 -P wrong -s 8 > /dev/null 2>&1
+tpm2_dictionarylockout -s -n 1 -t 7200 -l 86400 || exit 2
+expect "the TPM is in lockout"                   "1" "$(tpm2_getcap properties-variable | awk '/inLockout/{print $2}')"
+serve_start
+before=$(nv)
+expect "a witness head is still sealed"          "sealed" "$(ask daemon "head $CTX 900 $(h lockout)")"
+expect "and the index moved"                     "$(extend_like_ddr "$before" witness "$CTX" 900 "$(h lockout)")" "$(nv)"
+serve_stop
+tpm2_dictionarylockout -s -n 32 -t 7200 -l 86400 || exit 2
+tpm2_dictionarylockout -c || exit 2
+tpm2_nvundefine 0x15000f0 -C o || exit 2
+
 echo "== after the service"
 out=$("$bin" check)
 expect "check: index in step"                    "index            in step" "$(echo "$out" | grep '^index  ')"
-has    "check: the anchor index name matches its definition" "0x1500018 attributes 0x20040044, name " "$(echo "$out" | grep '0x1500018' | grep 'matches the definition')"
-has    "check: the epoch counter name matches its definition" "0x1500019 attributes 0x20040014, name " "$(echo "$out" | grep '0x1500019' | grep 'matches the definition')"
+has    "check: the anchor index name matches its definition" "0x150001a attributes 0x22040044, name " "$(echo "$out" | grep '0x150001a' | grep 'matches the definition')"
+has    "check: the epoch counter name matches its definition" "0x1500019 attributes 0x22040014, name " "$(echo "$out" | grep '0x1500019' | grep 'matches the definition')"
 printf 'anchor shared wit' >> "$tmp/data/ledger"
 expect "check reports a torn ledger tail"        "torn tail        17 bytes" "$("$bin" check | grep 'torn tail')"
 serve_start
@@ -161,7 +182,7 @@ expect "serve cut the torn tail"                 "torn tail        0 bytes" "$("
 
 echo "== the epoch counter defined orderly"
 tpm2_nvundefine 0x1500019 -C o || exit 2
-tpm2_nvdefine 0x1500019 -C o -a "nt=counter|authread|authwrite|orderly" > /dev/null || exit 2
+tpm2_nvdefine 0x1500019 -C o -a "nt=counter|authread|authwrite|no_da|orderly" > /dev/null || exit 2
 tpm2_nvincrement 0x1500019 -C 0x1500019 || exit 2
 has    "serve refuses to start"                  "0x1500019 has attributes 0x" "$(serve_once)"
 has    "check refuses too"                       "0x1500019 has attributes 0x" "$("$bin" check 2>&1 > /dev/null)"
@@ -169,7 +190,7 @@ tpm2_nvundefine 0x1500019 -C o || exit 2
 "$bin" define > /dev/null || exit 2
 
 echo "== the index cleared and defined again"
-tpm2_nvundefine 0x1500018 -C o || exit 2
+tpm2_nvundefine 0x150001a -C o || exit 2
 "$bin" define > /dev/null || exit 2
 has    "check reports it, writing nothing"       "cleared: the anchor index is at its initial value" "$("$bin" check | grep '^index  ')"
 has    "serve refuses a ledger the index no longer holds" "the anchor index is at its initial value" "$(serve_once)"

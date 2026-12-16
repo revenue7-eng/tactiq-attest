@@ -53,18 +53,19 @@ pub mod state;
 mod tests;
 
 /// TPM handle of the anchor index (DDR-008 decision 1).
-pub const ANCHOR_NV_INDEX: u32 = 0x0150_0018;
+pub const ANCHOR_NV_INDEX: u32 = 0x0150_001A;
 /// Its attribute word once written: `TPM_NT_EXTEND`, authwrite, authread,
-/// written. Not `orderly`.
-pub const ANCHOR_NV_ATTRIBUTES_WRITTEN: u32 = 0x2004_0044;
+/// `no_da`, written. Not `orderly`.
+pub const ANCHOR_NV_ATTRIBUTES_WRITTEN: u32 = 0x2204_0044;
 /// Data size of the anchor index: one SHA-256 digest.
 pub const ANCHOR_NV_SIZE: u16 = 32;
 
 /// TPM handle of the gateway epoch counter (DDR-008 decision 11).
 pub const GATEWAY_EPOCH_NV_INDEX: u32 = 0x0150_0019;
-/// Its attribute word once written: counter, authwrite, authread, written;
-/// the same definition as the stop counter, not `orderly` (DDR-006).
-pub const GATEWAY_EPOCH_NV_ATTRIBUTES_WRITTEN: u32 = 0x2004_0014;
+/// Its attribute word once written: counter, authwrite, authread, `no_da`,
+/// written; the stop counter's definition plus `no_da`, not `orderly`
+/// (DDR-006).
+pub const GATEWAY_EPOCH_NV_ATTRIBUTES_WRITTEN: u32 = 0x2204_0014;
 
 /// Value of the anchor index before its first extend.
 pub const NV_INITIAL: [u8; 32] = [0u8; 32];
