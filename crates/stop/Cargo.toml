@@ -13,12 +13,14 @@ path = "src/main.rs"
 # Workspace crates plus sha2, which the envelope already brings in, and p256
 # with pem, already in the workspace for attest-appraise, to check the
 # operator's release: no async runtime, no HTTP framework, no serialisation
-# library in the service.
+# library in the service. libc, already in the lock file, for the one ioctl
+# that reads the stop key's state (input.rs).
 [dependencies]
 attest-envelope = { path = "../attest-envelope" }
 attest-stop = { path = "../attest-stop" }
 attest-tpm = { path = "../attest-tpm" }
 sha2 = "0.10"
+libc = "0.2"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
 
 [dev-dependencies]

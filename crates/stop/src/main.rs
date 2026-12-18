@@ -14,6 +14,17 @@
 //!   recover                        lift the stop with the operator's release (idempotent),
 //!                                  then confirm through the service
 //!   define [--initial stopped|running]   create the stop counter (default: stopped)
+//!   watch-input                    trip on every press of the physical stop input
+//!                                  (input.rs); a lost input is a stop
+//!   recover-from DIR               install the operator's release from DIR (the
+//!                                  operator's USB flash drive) if it verifies for
+//!                                  the next running epoch, then recover
+//!
+//! `watch-input` and `recover-from` also write a status receipt to
+//! `/data/tactiq/stop/receipts`, bound to the verifier nonce of this boot when
+//! `/run/tactiq-operator/nonce` holds one: the receipt shows the state after
+//! the press or the release, signed by the TPM after the verifier chose the
+//! nonce.
 //!
 //! Paths, the index and the listener are fixed in the binary, not taken from
 //! the environment, so the service and the operator commands cannot end up
@@ -44,21 +55,24 @@
 //!   * the AK is shared with tactiq-agent and has no authorization, so a
 //!     valid receipt proves the device and its measured build, not which
 //!     process on it asked for the signatures;
-//!   * a release image gives no shell, so trip and recover have no operator
-//!     channel there yet, and no way to put a release on the device;
+//!   * a release image gives no shell: there the operator stops the agent
+//!     with the physical input and lifts the stop with a release on a USB
+//!     flash drive, read at boot (`recover-from`); both depend on units of
+//!     the operating system that run these commands;
 //!   * a call whose check finished just before `trip` returned was allowed:
 //!     a stop applies to checks that begin after `trip` returns.
 
 mod config;
 mod core;
 mod http;
+mod input;
 mod port;
 mod release;
 
 use std::fs::{self, File};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -91,6 +105,14 @@ const RELEASE: ReleaseFiles = ReleaseFiles {
     record: "/data/tactiq/stop/release",
     sig: "/data/tactiq/stop/release.sig",
 };
+/// The verifier nonce of this boot, hex, put there from the operator's USB
+/// flash drive by the operating system before the services start.
+const NONCE_FILE: &str = "/run/tactiq-operator/nonce";
+/// Status receipts written after a press of the stop input and a release.
+const RECEIPTS: &str = "/data/tactiq/stop/receipts";
+/// File names of the release on the operator's media, inside the given dir.
+const MEDIA_RECORD: &str = "release";
+const MEDIA_SIG: &str = "release.sig";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -101,7 +123,11 @@ fn main() {
         "trip" => cmd_trip(),
         "recover" => cmd_recover(),
         "define" => define(&args[2..]),
-        _ => Err("usage: tactiq-stop serve | status [nonce-hex] | trip | recover | define [--initial stopped|running]".into()),
+        "watch-input" if args.len() == 2 => cmd_watch_input(),
+        "recover-from" if args.len() == 3 => cmd_recover_from(Path::new(&args[2])),
+        _ => Err("usage: tactiq-stop serve | status [nonce-hex] | trip | recover | define [--initial stopped|running] \
+                  | watch-input | recover-from DIR"
+            .into()),
     };
     if let Err(e) = r {
         eprintln!("tactiq-stop: {e}");
@@ -478,6 +504,181 @@ fn confirm_through_service(want: State) -> Result<(), String> {
         (State::Stopped, "200") => Err("THE SERVICE STILL ANSWERS 200: tool calls are NOT stopped".into()),
         (_, c) => Err(format!("service answered {c}, not what {want:?} should give")),
     }
+}
+
+/// The verifier nonce of this boot, or none. A missing file is no nonce; a
+/// malformed one is reported and ignored here, because nothing on the stop
+/// path may wait on it: receipts are then written without a nonce, and a
+/// verifier that asked for one rejects them as not fresh.
+fn boot_nonce() -> Vec<u8> {
+    let p = Path::new(NONCE_FILE);
+    let raw = match crate::port::read_bounded(p, 129) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            eprintln!("tactiq-stop: nonce ignored: {e}");
+            return Vec::new();
+        }
+    };
+    let body = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    match std::str::from_utf8(body).map_err(|_| "not ASCII".to_string()).and_then(hex_decode) {
+        Ok(n) => match attest_stop::check_nonce(&n) {
+            Ok(()) => n,
+            Err(e) => {
+                eprintln!("tactiq-stop: nonce in {NONCE_FILE} ignored: {e}");
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            eprintln!("tactiq-stop: nonce in {NONCE_FILE} ignored: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Write a status receipt, bound to the boot's nonce, under `RECEIPTS`, named
+/// by the counter and what caused it. Never overwrites: a second receipt for
+/// the same counter and cause gets a suffix.
+fn write_receipt(cause: &str) -> Result<PathBuf, String> {
+    let nonce = boot_nonce();
+    let work = work_dir()?;
+    let _lock = admin_lock(&work)?;
+    let scratch = Scratch::new(&work)?;
+    let owned = Owned::load(&scratch.0)?;
+    let tpm = Real { scratch: &scratch.0 };
+    let receipt = core::status(&tpm, &owned.ctx(), &nonce)?;
+    let rec = core::record_of(&receipt)?;
+    let dir = Path::new(RECEIPTS);
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            format!("{:020}-{cause}.tqsr", rec.stop_epoch)
+        } else {
+            format!("{:020}-{cause}-{n}.tqsr", rec.stop_epoch)
+        };
+        let p = dir.join(name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                f.write_all(&receipt)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("write {}: {e}", p.display()))?;
+                return Ok(p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", p.display())),
+        }
+    }
+    Err(format!("{RECEIPTS}: no free name for counter {}", rec.stop_epoch))
+}
+
+fn note_receipt(cause: &str) {
+    match write_receipt(cause) {
+        Ok(p) => eprintln!("tactiq-stop: status receipt {}", p.display()),
+        Err(e) => eprintln!("tactiq-stop: no status receipt ({cause}): {e}"),
+    }
+}
+
+/// Trip until the counter says stopped. A press is an order to stop: if the
+/// TPM or the lock is busy, try again rather than drop it. While this loops
+/// the gateway still asks the service, which denies whenever it cannot read
+/// a running state.
+fn trip_until_done(why: &str) {
+    loop {
+        match admin(|tpm| core::trip(tpm), State::Stopped) {
+            Ok(()) => {
+                eprintln!("tactiq-stop: stopped ({why})");
+                return;
+            }
+            Err(e) => {
+                eprintln!("tactiq-stop: trip ({why}) failed, retrying: {e}");
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Watch the physical stop input. Every press trips. A missing or failing
+/// input trips too, then this exits with an error so systemd restarts it.
+fn cmd_watch_input() -> Result<(), String> {
+    let dev = match input::find_device(Path::new("/sys"), input::DEVICE_NAME) {
+        Ok(d) => d,
+        Err(e) => {
+            trip_until_done("stop input missing");
+            return Err(e);
+        }
+    };
+    let mut f = match File::open(&dev) {
+        Ok(f) => f,
+        Err(e) => {
+            trip_until_done("stop input cannot be opened");
+            return Err(format!("open {}: {e}", dev.display()));
+        }
+    };
+    note_receipt("boot");
+    match input::key_held(&f) {
+        Ok(true) => {
+            trip_until_done("stop input held");
+            note_receipt("input");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            trip_until_done("stop input state unreadable");
+            return Err(format!("{}: {e}", dev.display()));
+        }
+    }
+    eprintln!("tactiq-stop: watching {} ({})", dev.display(), input::DEVICE_NAME);
+    let why = input::watch(&mut f, || {
+        trip_until_done("stop input pressed");
+        note_receipt("input");
+    });
+    trip_until_done("stop input lost");
+    Err(why)
+}
+
+/// Install the operator's release from `dir` and lift the stop. The release
+/// is checked against this device, the operator key on the dm-verity root and
+/// the epoch the counter would move to before anything is written, so media
+/// with no release, a stale one or a forged one change nothing and leave the
+/// agent stopped. `recover` then checks it again under the lock.
+fn cmd_recover_from(dir: &Path) -> Result<(), String> {
+    let src_rec = dir.join(MEDIA_RECORD);
+    let src_sig = dir.join(MEDIA_SIG);
+    let rec = crate::port::read_bounded(&src_rec, crate::release::MAX_RECORD)?
+        .ok_or_else(|| format!("no {} on the operator media; nothing was changed", src_rec.display()))?;
+    let sig = crate::port::read_bounded(&src_sig, crate::release::MAX_SIG)?
+        .ok_or_else(|| format!("no {} on the operator media; nothing was changed", src_sig.display()))?;
+    let device_id = read_device_id(Path::new(KEYS_DIR))?;
+    let operator_key = load_operator_key()?;
+    let work = work_dir()?;
+    let at = {
+        let _lock = admin_lock(&work)?;
+        attest_tpm::verify_stop_counter()?;
+        Real { scratch: &work }.read_counter()?
+    };
+    let target = if core::state_of(at) == State::Running { at } else { at + 1 };
+    crate::release::check(&operator_key, &rec, &sig, &device_id, target)
+        .map_err(|e| format!("{e} (counter {at}, next running epoch {target}); nothing was changed"))?;
+    install(Path::new(RELEASE.sig), &sig)?;
+    install(Path::new(RELEASE.record), &rec)?;
+    let r = cmd_recover();
+    note_receipt("recover");
+    r
+}
+
+/// Replace `dst` with `data`: a temporary file beside it, synced, then
+/// renamed over it, so a power cut leaves the old file or the new one.
+fn install(dst: &Path, data: &[u8]) -> Result<(), String> {
+    let dir = dst.parent().ok_or("release path has no directory")?;
+    let tmp = dst.with_extension("new");
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o640)
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, dst).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dst.display()))?;
+    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("sync {}: {e}", dir.display()))
 }
 
 fn define(args: &[String]) -> Result<(), String> {
