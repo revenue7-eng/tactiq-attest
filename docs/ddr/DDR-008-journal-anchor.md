@@ -308,7 +308,16 @@ action that happened and left no trace.
     owner authorization, define it again (`tactiq-anchor define`) and start
     the service with a new, empty ledger. Records written from then on are
     covered from the initial value and pass; the closed period stays a
-    finding. No command does this yet; it is done by hand.
+    finding. No command does this yet; it is done by hand. The procedure is
+    shown end to end on swtpm (attest-appraise
+    `tests/fixtures/anchor/make-period.sh`, tests `period::*`): the closed
+    receipt verifies with its break and does not pass; after undefine and
+    `define` the service starts on no ledger, its first anchor passes from the
+    initial value, and the two receipts do not verify against each other's
+    ledger. Moving the ledger aside without undefining the index is not
+    enough: the service then ledgers a break against the old value at its
+    first anchor. Besides the ledger the service's directory holds only its
+    lock file.
 
 15. **A bucket's level is recomputed from the ledger, by the TPM clock.**
     Each `anchor` entry names the bucket its token came from (`gateway` or

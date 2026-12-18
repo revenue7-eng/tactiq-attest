@@ -242,3 +242,74 @@ fn another_build_or_another_device_is_refused() {
     let e = verify_anchor_receipt(GOOD, GOOD_LEDGER, &[], &t).unwrap_err();
     assert!(e.contains("receipt is from device"), "{e}");
 }
+
+// DDR-008 decision 14, closing a period, end to end on swtpm
+// (fixtures/anchor/make-period.sh): anchors 2 and 3, an extend around the
+// service, a break the service ledgered at anchor 5, a receipt; then the
+// ledger moved aside, the index undefined and defined again, the service on
+// no ledger, anchor 7, a receipt.
+mod period {
+    use super::*;
+
+    const CLOSED: &[u8] = include_bytes!("fixtures/anchor/period-closed.tqar");
+    const CLOSED_LEDGER: &[u8] = include_bytes!("fixtures/anchor/period-closed.tqar.ledger");
+    const NEW: &[u8] = include_bytes!("fixtures/anchor/period-new.tqar");
+    const NEW_LEDGER: &[u8] = include_bytes!("fixtures/anchor/period-new.tqar.ledger");
+    const WITNESS: &[u8] = include_bytes!("fixtures/anchor/period-witness.jsonl");
+
+    fn ak() -> AkKey {
+        AkKey::from_tpm2b_public(include_bytes!("fixtures/anchor/period-ak.pub")).unwrap()
+    }
+
+    #[test]
+    fn the_closed_period_is_a_finding_with_its_break() {
+        let (k, w) = (ak(), j(WITNESS));
+        let f = verify_anchor_receipt(CLOSED, CLOSED_LEDGER, &[("witness", &w)], &trust(&k, &N1)).unwrap();
+        assert_eq!(f.verdict.breaks, 1);
+        assert!(!f.verdict.pass());
+        // anchor 5, after the break, covers 1..5 by the chain, from the
+        // break's value: nothing is reported lost, and the break alone keeps
+        // the verdict from passing
+        let fw = &f.verdict.journals[0];
+        assert_eq!((fw.covered_through, fw.lost_to_break, fw.parting.clone()), (Some(5), None, None));
+    }
+
+    #[test]
+    fn the_new_period_passes_from_the_initial_value() {
+        let (k, w) = (ak(), j(WITNESS));
+        let f = verify_anchor_receipt(NEW, NEW_LEDGER, &[("witness", &w)], &trust(&k, &N2)).unwrap();
+        assert_eq!((f.verdict.nv_match.clone(), f.verdict.breaks, f.anchors), (NvMatch::Whole, 0, 1));
+        assert!(f.verdict.pass());
+        let fw = &f.verdict.journals[0];
+        assert_eq!((fw.records, fw.covered_through, fw.after_last_anchor), (8, Some(7), 1));
+    }
+
+    #[test]
+    fn the_two_periods_do_not_mix() {
+        let (k, w) = (ak(), j(WITNESS));
+        // the new receipt read against the closed ledger, and the reverse
+        assert!(verify_anchor_receipt(NEW, CLOSED_LEDGER, &[("witness", &w)], &trust(&k, &N2)).is_err());
+        assert!(verify_anchor_receipt(CLOSED, NEW_LEDGER, &[("witness", &w)], &trust(&k, &N1)).is_err());
+    }
+
+    #[test]
+    fn an_edit_before_the_new_anchor_parts_at_it() {
+        // the witness journal with record 6 changed and the chain recomputed
+        let text = String::from_utf8(WITNESS.to_vec()).unwrap();
+        let mut prev = "0".repeat(64);
+        let mut out = String::new();
+        for (i, line) in text.lines().enumerate() {
+            let n = i + 1;
+            let body = line.split_once(",\"boot_id\"").unwrap().1;
+            let body = if n == 6 { body.replace("\"n\":", "\"n\":9") } else { body.to_string() };
+            let l = format!("{{\"seq\":{n},\"prev\":\"{prev}\",\"boot_id\"{body}");
+            prev = attest_anchor::hex(&attest_anchor::line_hash(l.as_bytes()));
+            out.push_str(&l);
+            out.push('\n');
+        }
+        let (k, w) = (ak(), j(out.as_bytes()));
+        let f = verify_anchor_receipt(NEW, NEW_LEDGER, &[("witness", &w)], &trust(&k, &N2)).unwrap();
+        assert!(!f.verdict.pass());
+        assert_eq!(f.verdict.journals[0].parting, Some(Parting::Differs { seq: 7, last_good: None }));
+    }
+}
