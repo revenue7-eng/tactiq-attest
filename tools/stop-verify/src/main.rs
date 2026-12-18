@@ -72,6 +72,26 @@ const USAGE: &str = "usage:\n  tactiq-stop-verify nonce\n  tactiq-stop-verify ch
                      --pcr-ref FILE [--slot A|B] (--nonce HEX | --no-nonce)\n  tactiq-stop-verify interval FIRST SECOND --ak FILE \
                      --device ID --pcr-ref FILE [--slot A|B] --nonce-first HEX --nonce-second HEX";
 
+/// Largest input read. A stop receipt of the reference board is under 1 KB,
+/// a PCR reference about 5 KB; a file past this is refused before it is read.
+const INPUT_MAX: u64 = 1 << 20;
+
+/// Read at most INPUT_MAX bytes; a file past it is refused unread.
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = fs::File::open(path).map_err(|e| format!("read {path}: {e}"))?;
+    let mut b = Vec::new();
+    f.take(INPUT_MAX + 1).read_to_end(&mut b).map_err(|e| format!("read {path}: {e}"))?;
+    if b.len() as u64 > INPUT_MAX {
+        return Err(format!("read {path}: larger than {INPUT_MAX} bytes"));
+    }
+    Ok(b)
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    String::from_utf8(read(path)?).map_err(|e| format!("read {path}: {e}"))
+}
+
 fn nonce() -> Result<(), String> {
     use std::io::Read;
     let mut b = [0u8; 32];
@@ -134,10 +154,10 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
 
 fn check(a: &[String]) -> Result<u8, String> {
     let o = opts(a)?;
-    let receipt = fs::read(o.receipt).map_err(|e| format!("read {}: {e}", o.receipt))?;
-    let ak_bytes = fs::read(o.ak).map_err(|e| format!("read {}: {e}", o.ak))?;
+    let receipt = read(o.receipt)?;
+    let ak_bytes = read(o.ak)?;
     let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| format!("{}: {e}", o.ak))?;
-    let ref_text = fs::read_to_string(o.pcr_ref).map_err(|e| format!("read {}: {e}", o.pcr_ref))?;
+    let ref_text = read_text(o.pcr_ref)?;
     let (composite, ref_note) = reference_composite(&ref_text, o.slot)?;
     let device_id = device_id(o.device)?;
 
@@ -228,11 +248,11 @@ fn interval(a: &[String]) -> Result<u8, String> {
     }
     let (ak_path, pcr_path) = (ak.ok_or("--ak is required")?, pcr_ref.ok_or("--pcr-ref is required")?);
     let device = device.ok_or("--device is required")?;
-    let r1 = fs::read(first).map_err(|e| format!("read {first}: {e}"))?;
-    let r2 = fs::read(second).map_err(|e| format!("read {second}: {e}"))?;
-    let ak_bytes = fs::read(ak_path).map_err(|e| format!("read {ak_path}: {e}"))?;
+    let r1 = read(first)?;
+    let r2 = read(second)?;
+    let ak_bytes = read(ak_path)?;
     let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| format!("{ak_path}: {e}"))?;
-    let ref_text = fs::read_to_string(pcr_path).map_err(|e| format!("read {pcr_path}: {e}"))?;
+    let ref_text = read_text(pcr_path)?;
     let (composite, ref_note) = reference_composite(&ref_text, slot)?;
     let t = StopTrust {
         ak: &ak,

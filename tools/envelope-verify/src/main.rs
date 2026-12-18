@@ -137,8 +137,32 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
     })
 }
 
+/// Largest input read, except the IMA list (ima::MAX_LIST, which the parser
+/// already held to, but only after reading the whole file). The envelope
+/// files of the reference board are under 200 bytes, a PCR reference about
+/// 5 KB; a file past this is not ours and is refused before it is read.
+const INPUT_MAX: u64 = 1 << 20;
+
+/// Read at most `max` bytes; a file past it is refused unread. The length is
+/// taken from what is read, not only from metadata, so a file that grows
+/// between the two is still caught.
+fn read_max(path: &str, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = fs::File::open(path).map_err(|e| format!("read {path}: {e}"))?;
+    let mut b = Vec::new();
+    f.take(max + 1).read_to_end(&mut b).map_err(|e| format!("read {path}: {e}"))?;
+    if b.len() as u64 > max {
+        return Err(format!("read {path}: larger than {max} bytes"));
+    }
+    Ok(b)
+}
+
 fn read(path: &str) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("read {path}: {e}"))
+    read_max(path, INPUT_MAX)
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    String::from_utf8(read(path)?).map_err(|e| format!("read {path}: {e}"))
 }
 
 fn check(a: &[String]) -> Result<u8, String> {
@@ -150,12 +174,12 @@ fn check(a: &[String]) -> Result<u8, String> {
     let bundle = if Path::new(&bundle_path).exists() { read(&bundle_path)? } else { Vec::new() };
 
     let ak = AkKey::from_tpm2b_public(&read(o.ak)?).map_err(|e| format!("{}: {e}", o.ak))?;
-    let ref_text = fs::read_to_string(o.pcr_ref).map_err(|e| format!("read {}: {e}", o.pcr_ref))?;
+    let ref_text = read_text(o.pcr_ref)?;
     let (ref_pcrs, ref_note) = reference_pcrs(&ref_text, o.slot)?;
     let ima_list = match o.ima_log {
         None => None,
         Some(path) => {
-            let (entries, dlen) = ima::parse(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
+            let (entries, dlen) = ima::parse(&read_max(path, ima::MAX_LIST as u64)?).map_err(|e| format!("{path}: {e}"))?;
             let mut in_list: Vec<u32> = entries.iter().map(|e| e.pcr).collect();
             in_list.sort_unstable();
             in_list.dedup();

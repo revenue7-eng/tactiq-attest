@@ -346,3 +346,19 @@ fn a_break_written_by_the_holder_does_not_pass_edited_records() {
     assert_eq!(v.breaks, 1);
     assert!(!v.pass(), "edited records passed after a holder-written break: {:?}", v.journals[0]);
 }
+
+// Audit, low: `head_at` took `(seq - 1) as usize`, which on a 32-bit target
+// (wasm32, where the verifier runs in a browser) drops the high bits. An
+// anchor at seq 2^32 + 1 then read the head of record 1, and a journal cut
+// to its first record looked covered.
+#[test]
+fn a_seq_past_usize_is_missing_not_record_one() {
+    let w = parse(&journal_bytes(3, None));
+    let big = (1u64 << 32) + 1;
+    let h = w.head_at(1).unwrap();
+    assert_eq!(w.head_at(big), None);
+    let l = vec![Entry::Anchor(Anchor::new(Bucket::Shared, "witness", CTX, big, h, S).unwrap())];
+    let v = replay(&l, &tpm(&l, false), &[("witness", &w)]).unwrap();
+    assert!(!v.pass());
+    assert_eq!(v.journals[0].parting, Some(Parting::Missing { seq: big, journal_last: 3 }));
+}
