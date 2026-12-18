@@ -365,8 +365,10 @@ fn auth_file(var: &str) -> Result<Option<PathBuf>, String> {
 ///      because defining any of them later takes the owner secret;
 ///   2. persists a storage root key at `TACTIQ_SRK_HANDLE` (0x81000001), so
 ///      keys created at run time need no owner secret;
-///   3. sets the owner, then the lockout authorization from the new files;
-///   4. checks TPM_PT_PERMANENT reports both as set, that the owner hierarchy
+///   3. sets the dictionary-attack parameters (`attest_tpm::DA_*`) with the
+///      lockout value in force, before any authorization changes;
+///   4. sets the owner, then the lockout authorization from the new files;
+///   5. checks TPM_PT_PERMANENT reports both as set, that the owner hierarchy
 ///      refuses an empty authorization and accepts the new one.
 /// The endorsement hierarchy stays empty: the AK and the EK are created
 /// under it at provisioning. The secrets are read from files and never
@@ -427,6 +429,14 @@ fn cmd_close_owner(paths: &Paths, work: &Path) -> Result<(), String> {
         } else {
             "already present"
         }
+    );
+
+    tpm::set_dictionary_lockout(cur_lockout.as_deref())?;
+    println!(
+        "dictionary attack: limit {}, a failed try forgotten after {} s, lockout hierarchy after {} s",
+        tpm::DA_MAX_TRIES,
+        tpm::DA_RECOVERY_INTERVAL_SECS,
+        tpm::DA_LOCKOUT_RECOVERY_SECS
     );
 
     tpm::change_hierarchy_auth("owner", cur_owner.as_deref(), &new_owner)?;
