@@ -54,7 +54,10 @@ impl Journal {
         if seq == 0 {
             return None;
         }
-        self.records.get((seq - 1) as usize).map(|r| r.head)
+        // try_from, not `as`: on a 32-bit target (wasm32) `as` drops the
+        // high bits, and seq 2^32 + 1 read record 1.
+        let i = usize::try_from(seq - 1).ok()?;
+        self.records.get(i).map(|r| r.head)
     }
 }
 
