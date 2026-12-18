@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The verifier's nonce in the agent's envelope, on a software TPM, end to end:
-# tactiq-agent attest --nonce, then tactiq-envelope-verify check --nonce.
+# tactiq-agent attest --nonce and run with TACTIQ_NONCE_FILE, then
+# tactiq-envelope-verify check --nonce.
 #
 #   bash tests/nonce/run.sh      # exit 0 when every case holds
 #
@@ -86,6 +87,37 @@ s0="$tmp/out/$(cd "$tmp/out" && ls *.msg | sed 's/\.msg$//')"
 [ ! -e "$s0.bundle" ] && ok "no .bundle written" || bad ".bundle written without a nonce"
 accept "checked without a nonce: accepted"                  "$s0" "${base[@]}"
 refuse "checked with N1: carries none"        "carries no nonce" "$s0" "${base[@]}" --nonce "$n1"
+
+echo "== run: the nonce comes from TACTIQ_NONCE_FILE, read once at start"
+# run_for SECONDS: run the service loop at a 1 s interval, then stop it.
+run_for() { TACTIQ_INTERVAL_SECS=1 "$agent" run > "$tmp/run.out" 2>&1 & local p=$!; sleep "$1"; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }
+rm -f "$tmp/out"/*
+printf '%s\n' "$n1" > "$tmp/nonce"
+TACTIQ_NONCE_FILE="$tmp/nonce" run_for 4
+grep -q "verifier nonce from $tmp/nonce: 32 bytes" "$tmp/run.out" && ok "run names the nonce file" || { bad "run did not report the nonce"; cat "$tmp/run.out"; }
+nmsg=$(ls "$tmp/out"/*.msg 2>/dev/null | wc -l); nb=$(ls "$tmp/out"/*.bundle 2>/dev/null | wc -l)
+[ "$nmsg" -ge 2 ] && [ "$nmsg" -eq "$nb" ] && ok "$nmsg envelopes, each with its .bundle" || bad "envelopes $nmsg, bundles $nb"
+for m in "$tmp/out"/*.msg; do
+  st=${m%.msg}
+  accept "run envelope $(basename "$st") checked with N1: accepted" "$st" "${base[@]}" --nonce "$n1"
+  refuse "run envelope $(basename "$st") checked with N2"  "another challenge" "$st" "${base[@]}" --nonce "$n2"
+done
+
+echo "== run: no file at TACTIQ_NONCE_FILE, envelopes as before"
+rm -f "$tmp/out"/* "$tmp/nonce"
+TACTIQ_NONCE_FILE="$tmp/nonce" run_for 3
+grep -q "no nonce file at $tmp/nonce" "$tmp/run.out" && ok "run says there is no nonce" || { bad "no such line"; cat "$tmp/run.out"; }
+[ "$(ls "$tmp/out"/*.msg 2>/dev/null | wc -l)" -ge 1 ] && [ -z "$(ls "$tmp/out"/*.bundle 2>/dev/null)" ] && ok "envelopes written, no .bundle" || bad "unexpected files: $(ls "$tmp/out")"
+s0="$tmp/out/$(cd "$tmp/out" && ls *.msg | head -n 1 | sed 's/\.msg$//')"
+refuse "checked with N1: carries none"        "carries no nonce" "$s0" "${base[@]}" --nonce "$n1"
+
+echo "== run: a malformed nonce file stops the unit before any envelope"
+for content in "$(printf 'ab%.0s' $(seq 15))" "zz$(printf 'ab%.0s' $(seq 15))" ""; do
+  rm -f "$tmp/out"/*
+  printf '%s' "$content" > "$tmp/nonce"
+  if TACTIQ_NONCE_FILE="$tmp/nonce" TACTIQ_INTERVAL_SECS=1 timeout 5 "$agent" run > "$tmp/run.out" 2>&1; then rc=0; else rc=$?; fi
+  [ "$rc" -eq 1 ] && [ -z "$(ls -A "$tmp/out")" ] && ok "file of ${#content} chars: exit 1, nothing written" || { bad "file of ${#content} chars: exit $rc, files: $(ls "$tmp/out")"; cat "$tmp/run.out"; }
+done
 
 [ $fail -eq 0 ] && echo "ALL HOLD" || echo "SOME FAILED"
 exit $fail
