@@ -335,6 +335,92 @@ pub fn parse_permanent(listing: &str) -> R<Permanent> {
     })
 }
 
+/// Dictionary-attack parameters set at provisioning (`close-owner`).
+///
+/// Failed tries before lockout. The TCG default on the reference Infineon part.
+pub const DA_MAX_TRIES: u32 = 32;
+/// Seconds after which one failed try is forgotten. The AK and the epoch and
+/// stop counters have no `no_da`: a use of any of them followed by a power cut
+/// counts as a failed try. At the part's 7200 s those tries outlived the
+/// power cuts and the reference board reached lockout with no wrong password
+/// ever given (tactiq-os measurements/floor-read-platform-board-20261216.md);
+/// in lockout the agent cannot attest and the stop service cannot answer.
+/// At 10 s a try is gone before the agent's first use of the next boot. The
+/// price: a guess at a DA-protected object every 10 s instead of every 2 h.
+/// No object of this code has a guessable authorization (the counters and
+/// the AK have none; owner and lockout are 32 random bytes); an object with
+/// a short PIN would need this value back up.
+pub const DA_RECOVERY_INTERVAL_SECS: u32 = 10;
+/// Seconds before the lockout hierarchy takes a try again after a wrong
+/// lockout authorization. Kept at the part's value: one guess a day.
+pub const DA_LOCKOUT_RECOVERY_SECS: u32 = 86400;
+
+/// The dictionary-attack parameters in force: limit, interval, lockout
+/// recovery, and the failed-try counter. Needs no authorization.
+pub fn dictionary_lockout_params() -> R<(u32, u32, u32, u32)> {
+    let o = run(&["tpm2_getcap", "properties-variable"])?;
+    parse_da_params(&String::from_utf8_lossy(&o))
+}
+
+/// Parse the four DA values of `tpm2_getcap properties-variable`.
+pub fn parse_da_params(listing: &str) -> R<(u32, u32, u32, u32)> {
+    let get = |name: &str| -> R<u32> {
+        let v = listing
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix(name)?
+                    .strip_prefix(':')
+                    .map(|v| v.trim().to_string())
+            })
+            .ok_or_else(|| format!("tpm2_getcap has no {name}"))?;
+        let v = v.strip_prefix("0x").map_or_else(
+            || v.parse::<u32>().ok(),
+            |h| u32::from_str_radix(h, 16).ok(),
+        );
+        v.ok_or_else(|| format!("tpm2_getcap {name}: not a number"))
+    };
+    Ok((
+        get("TPM2_PT_MAX_AUTH_FAIL")?,
+        get("TPM2_PT_LOCKOUT_INTERVAL")?,
+        get("TPM2_PT_LOCKOUT_RECOVERY")?,
+        get("TPM2_PT_LOCKOUT_COUNTER")?,
+    ))
+}
+
+/// Set the dictionary-attack parameters to `DA_*` with the lockout
+/// authorization in force (`lockout`, None when it is empty), and read them
+/// back. A wrong lockout value locks the lockout hierarchy for
+/// `DA_LOCKOUT_RECOVERY_SECS`.
+pub fn set_dictionary_lockout(lockout: Option<&Path>) -> R<()> {
+    let (n, t, l) = (
+        DA_MAX_TRIES.to_string(),
+        DA_RECOVERY_INTERVAL_SECS.to_string(),
+        DA_LOCKOUT_RECOVERY_SECS.to_string(),
+    );
+    let auth = lockout.map(|p| format!("file:{}", p.display()));
+    let mut args = vec!["tpm2_dictionarylockout", "-s", "-n", &n, "-t", &t, "-l", &l];
+    if let Some(a) = auth.as_deref() {
+        args.push("-p");
+        args.push(a);
+    }
+    run(&args)?;
+    let (max, interval, recovery, _) = dictionary_lockout_params()?;
+    if (max, interval, recovery)
+        != (
+            DA_MAX_TRIES,
+            DA_RECOVERY_INTERVAL_SECS,
+            DA_LOCKOUT_RECOVERY_SECS,
+        )
+    {
+        return Err(format!(
+            "dictionary-attack parameters read back as limit {max}, interval {interval} s, \
+             recovery {recovery} s; want {DA_MAX_TRIES}, {DA_RECOVERY_INTERVAL_SECS}, {DA_LOCKOUT_RECOVERY_SECS}"
+        ));
+    }
+    Ok(())
+}
+
 /// Set a new authorization value on the owner or lockout hierarchy, from
 /// files of raw bytes, so that no secret appears in argv. `current` is the
 /// file with the value in force, None when it is empty.
@@ -983,6 +1069,14 @@ pub fn parse_readclock(listing: &str) -> R<(u64, u32, u32)> {
 #[cfg(test)]
 mod anchor_tests {
     use super::*;
+
+    #[test]
+    fn da_params_parse() {
+        let out = "TPM2_PT_PERMANENT:\n  inLockout: 0\nTPM2_PT_LOCKOUT_COUNTER: 0x4\nTPM2_PT_MAX_AUTH_FAIL: 0x20\nTPM2_PT_LOCKOUT_INTERVAL: 0x1C20\nTPM2_PT_LOCKOUT_RECOVERY: 0x15180\n";
+        assert_eq!(parse_da_params(out).unwrap(), (32, 7200, 86400, 4));
+        assert!(parse_da_params("TPM2_PT_MAX_AUTH_FAIL: 0x20\n").is_err());
+        assert!(parse_da_params(&out.replace("0x1C20", "zz")).is_err());
+    }
 
     #[test]
     fn anchor_attributes_word() {

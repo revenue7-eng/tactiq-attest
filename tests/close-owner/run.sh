@@ -67,6 +67,24 @@ must_refuse "move the TPM clock forward"  tpm2_setclock -c o "$ahead"
 # last: in --no-close it succeeds and changes the owner value for the checks after it
 must_refuse "set a new owner auth"        tpm2_changeauth -c owner "file:$tmp/lockout.auth"
 
+echo "== dictionary-attack parameters"
+dap() { v=$(tpm2_getcap properties-variable | awk -v k="$1:" '$1==k {print $2}'); echo $((v)); }
+if [ "$(dap TPM2_PT_LOCKOUT_INTERVAL)" = 10 ] && [ "$(dap TPM2_PT_MAX_AUTH_FAIL)" = 32 ] \
+   && [ "$(dap TPM2_PT_LOCKOUT_RECOVERY)" = 86400 ]; then
+  ok "limit 32, one failed try forgotten every 10 s, lockout hierarchy back after 24 h"
+else
+  bad "parameters: limit $(dap TPM2_PT_MAX_AUTH_FAIL), interval $(dap TPM2_PT_LOCKOUT_INTERVAL), recovery $(dap TPM2_PT_LOCKOUT_RECOVERY)"
+fi
+# A failed try is forgotten within the interval; with the TPM default (7200 s)
+# it stays, and power cuts after uses of the AK or the counters pile up to a
+# lockout (tactiq-os measurements/floor-read-platform-board-20261216.md).
+tpm2_nvdefine 0x15000f0 -C o -P "file:$tmp/owner.auth" -s 8 -a "authread|authwrite" -p right > /dev/null 2>&1
+tpm2_nvread 0x15000f0 -C 0x15000f0 -P wrong -s 8 > /dev/null 2>&1
+c0=$(dap TPM2_PT_LOCKOUT_COUNTER); sleep 12; c1=$(dap TPM2_PT_LOCKOUT_COUNTER)
+if [ "$c0" = 1 ] && [ "$c1" = 0 ]; then ok "a failed try counted, then forgotten 12 s later"
+else bad "failed-try counter $c0, 12 s later $c1"; fi
+tpm2_nvundefine 0x15000f0 -C o -P "file:$tmp/owner.auth" > /dev/null 2>&1
+
 echo "== what keeps working without the secret"
 must_work "AK still in place"             tpm2_readpublic -c 0x81010100
 must_work "agent attest"                  "$agent" attest
