@@ -20,7 +20,9 @@
 //! Envelope v2 (DDR-004): `<stem>.msg` is the 93-byte message above,
 //! `<stem>.attest` the `TPMS_ATTEST` of a TPM quote whose qualifying data is
 //! SHA-256 of the message, `<stem>.sig` the AK signature over `.attest`.
-//!   run         attest on an interval, feeding the systemd watchdog
+//!   run         attest on an interval, feeding the systemd watchdog; with
+//!               TACTIQ_NONCE_FILE set, every envelope of this start carries
+//!               the verifier nonce read from that file once, at start
 //!   status      report provisioning state and whether the AK is in place
 //!
 //! The AK lives at `tpm::ak_handle()` in the endorsement hierarchy (DDR-005).
@@ -102,6 +104,51 @@ fn parse_nonce_hex(s: &str) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(b)
+}
+
+/// Longest nonce file accepted: the longest nonce in hex and one LF.
+const NONCE_FILE_MAX: usize = NONCE_MAX * 2 + 1;
+
+/// Read the verifier nonce for `run` from `path`.
+///
+/// The file holds the nonce in hex, optionally followed by one LF, and
+/// nothing else. It is put in place before the agent starts by whoever
+/// carries the verifier's challenge onto the device (on the reference
+/// board, a unit that copies it from the operator's USB flash drive at
+/// boot). `run` reads it once: every envelope of that start is bound to the
+/// same challenge, so a verifier sees envelopes made after it chose the
+/// value.
+///
+/// A missing file is not an error: the agent attests without a nonce, as
+/// before, and a verifier that asked for one rejects those envelopes as not
+/// fresh. Anything else wrong with the file is an error, so that a malformed
+/// challenge stops the unit instead of being silently dropped.
+fn read_nonce_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("nonce file {}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!("nonce file {}: not a regular file", path.display()));
+    }
+    if meta.len() > NONCE_FILE_MAX as u64 {
+        return Err(format!(
+            "nonce file {}: {} bytes, at most {NONCE_FILE_MAX}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let raw = fs::read(path).map_err(|e| format!("nonce file {}: {e}", path.display()))?;
+    if raw.len() > NONCE_FILE_MAX {
+        return Err(format!("nonce file {}: grew while read", path.display()));
+    }
+    let body = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let text = std::str::from_utf8(body)
+        .map_err(|_| format!("nonce file {}: not ASCII hex", path.display()))?;
+    parse_nonce_hex(text)
+        .map(Some)
+        .map_err(|e| format!("nonce file {}: {e}", path.display()))
 }
 
 /// The evidence bundle of one envelope: empty, or one verifier nonce section.
@@ -264,14 +311,30 @@ fn main() {
                 .ok()
                 .filter(|k| *k > 0)
                 .unwrap_or(DEFAULT_AUDIT_KEEP);
-            cmd_run(
-                &paths,
-                &work,
-                &out_dir,
-                &pcr_spec,
-                Duration::from_secs(secs),
-                keep,
-            )
+            match std::env::var("TACTIQ_NONCE_FILE") {
+                Ok(f) => read_nonce_file(Path::new(&f)).map(|n| (Some(f), n)),
+                Err(_) => Ok((None, None)),
+            }
+            .and_then(|(file, nonce)| {
+                match (&file, &nonce) {
+                    (Some(f), Some(n)) => {
+                        eprintln!("tactiq-agent: verifier nonce from {f}: {} bytes", n.len())
+                    }
+                    (Some(f), None) => {
+                        eprintln!("tactiq-agent: no nonce file at {f}; envelopes carry no nonce")
+                    }
+                    _ => {}
+                }
+                cmd_run(
+                    &paths,
+                    &work,
+                    &out_dir,
+                    &pcr_spec,
+                    Duration::from_secs(secs),
+                    keep,
+                    nonce.as_deref(),
+                )
+            })
         }
         "status" => cmd_status(&paths),
         "close-owner" => cmd_close_owner(&paths, &work),
@@ -282,14 +345,15 @@ fn main() {
                    provision <device-id>   first boot: key, counter, identity\n\
                    attest [--nonce HEX]    emit one signed envelope, bound to the\n\
                                            verifier's nonce when given (32..128 hex)\n\
-                   run                     attest on an interval (systemd)\n\
+                   run                     attest on an interval (systemd); with\n\
+                                           TACTIQ_NONCE_FILE, bound to the nonce in it\n\
                    status                  report provisioning state\n\
                    close-owner             persist the SRK, then set the owner and lockout\n\
                                            authorization (provisioning, see below)\n\
                  \n\
                  env: TACTIQ_KEYS_DIR TACTIQ_OUT_DIR TACTIQ_WORK_DIR\n\
                       TACTIQ_PCR_SPEC TACTIQ_INTERVAL_SECS TACTIQ_AUDIT_KEEP\n\
-                      TACTIQ_BOOT_LOG TACTIQ_IMA_LOG\n\
+                      TACTIQ_BOOT_LOG TACTIQ_IMA_LOG TACTIQ_NONCE_FILE\n\
                    TACTIQ_OWNER_AUTH_FILE TACTIQ_AK_HANDLE TACTIQ_NV_INDEX\n\
                  close-owner: TACTIQ_NEW_OWNER_AUTH_FILE TACTIQ_NEW_LOCKOUT_AUTH_FILE\n\
                       (new values), TACTIQ_OWNER_AUTH_FILE TACTIQ_LOCKOUT_AUTH_FILE\n\
@@ -941,6 +1005,7 @@ fn cmd_run(
     pcr_spec: &str,
     interval: Duration,
     keep: usize,
+    nonce: Option<&[u8]>,
 ) -> Result<(), String> {
     // Refuse to start at all on a bad identity, rather than starting and
     // failing every cycle.
@@ -963,7 +1028,7 @@ fn cmd_run(
     sd_notify("READY=1");
     loop {
         let started = Instant::now();
-        match cmd_attest(paths, work, out_dir, pcr_spec, &mut alloc, None)
+        match cmd_attest(paths, work, out_dir, pcr_spec, &mut alloc, nonce)
             .and_then(|_| prune_audit(&out, keep))
         {
             Ok(_) => sd_notify("WATCHDOG=1"),
@@ -1061,6 +1126,44 @@ mod tests {
         prune_ima_logs(&d, 2).unwrap();
         assert_eq!(listing(&d), vec!["ima-r0000000005.bin", "ima-r0000000009.bin", "ima-rnotes.bin"]);
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nonce_file_missing_means_no_nonce() {
+        let d = tmpdir("nonce-missing");
+        assert_eq!(read_nonce_file(&d.join("nonce")).unwrap(), None);
+    }
+
+    #[test]
+    fn nonce_file_is_hex_with_one_optional_lf() {
+        let d = tmpdir("nonce-ok");
+        let f = d.join("nonce");
+        fs::write(&f, "ab".repeat(32)).unwrap();
+        assert_eq!(read_nonce_file(&f).unwrap(), Some(vec![0xab; 32]));
+        fs::write(&f, format!("{}\n", "cd".repeat(16))).unwrap();
+        assert_eq!(read_nonce_file(&f).unwrap(), Some(vec![0xcd; 16]));
+    }
+
+    #[test]
+    fn a_malformed_nonce_file_is_an_error_not_a_missing_nonce() {
+        let d = tmpdir("nonce-bad");
+        let f = d.join("nonce");
+        for bad in [
+            String::new(),
+            "ab".repeat(15),
+            format!("{}\r\n", "ab".repeat(16)),
+            format!("{}\n\n", "ab".repeat(16)),
+            format!(" {}", "ab".repeat(16)),
+            "zz".repeat(16),
+            "ab".repeat(65),
+        ] {
+            fs::write(&f, &bad).unwrap();
+            assert!(read_nonce_file(&f).is_err(), "accepted {bad:?}");
+        }
+        assert!(
+            read_nonce_file(&d).is_err(),
+            "a directory is not a nonce file"
+        );
     }
 
     #[test]
