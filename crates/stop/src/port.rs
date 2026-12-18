@@ -57,7 +57,7 @@ impl ReleaseStore for ReleaseFiles {
 
 /// The whole file if it exists and is at most `limit` bytes; `None` if it
 /// does not exist. A longer file is an error rather than a truncated read.
-fn read_bounded(p: &Path, limit: usize) -> R<Option<Vec<u8>>> {
+pub(crate) fn read_bounded(p: &Path, limit: usize) -> R<Option<Vec<u8>>> {
     use std::io::Read;
     let f = match std::fs::File::open(p) {
         Ok(f) => f,

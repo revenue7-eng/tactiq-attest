@@ -430,6 +430,7 @@ dependencies = [
  "attest-envelope",
  "attest-stop",
  "attest-tpm",
+ "libc",
  "p256",
  "sha2",
 ]
