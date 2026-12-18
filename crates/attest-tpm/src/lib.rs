@@ -170,6 +170,30 @@ fn run(args: &[&str]) -> R<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// As `run`, with `input` on the tool's standard input.
+fn run_stdin(args: &[&str], input: &[u8]) -> R<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", args[0]))?;
+    child.stdin.take().ok_or("no stdin")?.write_all(input).map_err(|e| format!("{}: {e}", args[0]))?;
+    let out = child.wait_with_output().map_err(|e| format!("{}: {e}", args[0]))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
 /// True when `handle` appears in a `tpm2_getcap handles-*` listing.
 ///
 /// Exact match per line (`- 0x81010100`), case-insensitive, not a substring
@@ -772,14 +796,76 @@ pub fn parse_nv_name(listing: &str) -> R<Vec<u8>> {
         .collect()
 }
 
-/// Read the stop counter with the index's own auth. The value comes from the
+/// TPM2_NV_Read with the index's own authorization and the empty password
+/// session (TPM_RS_PW): `size` bytes from offset 0.
+fn nv_read_command(index: u32, size: u16) -> Vec<u8> {
+    const TPM_ST_SESSIONS: u16 = 0x8002;
+    const TPM_CC_NV_READ: u32 = 0x0000_014E;
+    const TPM_RS_PW: u32 = 0x4000_0009;
+    let mut c = Vec::with_capacity(35);
+    c.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+    c.extend_from_slice(&35u32.to_be_bytes());
+    c.extend_from_slice(&TPM_CC_NV_READ.to_be_bytes());
+    c.extend_from_slice(&index.to_be_bytes()); // authHandle: the index itself
+    c.extend_from_slice(&index.to_be_bytes()); // nvIndex
+    c.extend_from_slice(&9u32.to_be_bytes()); // authorizationSize
+    c.extend_from_slice(&TPM_RS_PW.to_be_bytes());
+    c.extend_from_slice(&[0, 0]); // nonce: empty
+    c.push(0); // sessionAttributes
+    c.extend_from_slice(&[0, 0]); // hmac: the empty authValue
+    c.extend_from_slice(&size.to_be_bytes());
+    c.extend_from_slice(&0u16.to_be_bytes()); // offset
+    c
+}
+
+/// The data of a TPM2_NV_Read response, held to exactly the shape the
+/// password session gives: success, a TPM2B of `size` bytes, and one empty
+/// session acknowledgement. Anything else is an error, never data.
+fn nv_read_response(r: &[u8], size: u16) -> R<Vec<u8>> {
+    let u16_at = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]);
+    let u32_at = |i: usize| u32::from_be_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+    if r.len() < 10 {
+        return Err(format!("NV_Read response of {} bytes", r.len()));
+    }
+    if u32_at(2) as usize != r.len() {
+        return Err(format!("NV_Read response says {} bytes, has {}", u32_at(2), r.len()));
+    }
+    if u32_at(6) != 0 {
+        return Err(format!("NV_Read refused: TPM response code 0x{:x}", u32_at(6)));
+    }
+    let n = size as usize;
+    // tag, size, rc, parameterSize, TPM2B (2 + n), session ack (5)
+    if u16_at(0) != 0x8002 || r.len() != 10 + 4 + 2 + n + 5 {
+        return Err(format!("NV_Read response of unexpected shape ({} bytes)", r.len()));
+    }
+    if u32_at(10) as usize != 2 + n || u16_at(14) != size {
+        return Err("NV_Read response carries another size than asked".into());
+    }
+    let ack = &r[16 + n..];
+    if ack != [0, 0, 1, 0, 0] {
+        return Err(format!("NV_Read session acknowledgement {}", hex_lower(ack)));
+    }
+    Ok(r[16..16 + n].to_vec())
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Read the stop counter with the index's own auth: one TPM2_NV_Read through
+/// `tpm2_send`, no session. On the reference board (Infineon SLB9670,
+/// tpm2-tools 5.8, 18.12.2026) 20 runs of `tpm2_nvread` took 13.0 s and 20
+/// runs of this command through `tpm2_send` 0.39 s, and the service reads the
+/// counter on every gateway call. The session the tool
+/// opens is unsalted and unbound with an empty authValue, so it protected
+/// nothing on the bus that this read gives up. The value comes from the
 /// tool's standard output, not from a file: a file in a shared directory can
 /// be overwritten between the tool writing it and this process reading it.
 pub fn stop_nv_read() -> R<u64> {
-    let raw = run(&["tpm2_nvread", STOP_NV_COUNTER, "-C", STOP_NV_COUNTER, "--size", "8"])?;
-    if raw.len() != 8 {
-        return Err(format!("stop counter read returned {} bytes, expected 8", raw.len()));
-    }
+    let index = u32::from_str_radix(STOP_NV_COUNTER.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("{STOP_NV_COUNTER}: {e}"))?;
+    let resp = run_stdin(&["tpm2_send"], &nv_read_command(index, 8))?;
+    let raw = nv_read_response(&resp, 8)?;
     let mut b = [0u8; 8];
     b.copy_from_slice(&raw);
     Ok(u64::from_be_bytes(b))
@@ -1116,6 +1202,60 @@ mod anchor_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{hex_lower, nv_read_command, nv_read_response};
+
+    // Bytes sent to and received from the reference board's TPM on
+    // 18.12.2026 with tpm2_send (stop counter 0x1fd5).
+    const BOARD_CMD: &str = "8002000000230000014e01500017015000170000000940000009000000000000080000";
+    const BOARD_RESP: &str = "80020000001d000000000000000a00080000000000001fd50000010000";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn nv_read_command_is_the_one_the_board_answered() {
+        assert_eq!(hex_lower(&nv_read_command(0x0150_0017, 8)), BOARD_CMD);
+    }
+
+    #[test]
+    fn nv_read_response_from_the_board() {
+        let r = unhex(BOARD_RESP);
+        assert_eq!(nv_read_response(&r, 8).unwrap(), 0x1fd5u64.to_be_bytes());
+    }
+
+    /// Against a TPM (tests/stop-read/run.sh): the counter value the script
+    /// read with tpm2_nvread, or an error when it says the index is gone.
+    #[test]
+    #[ignore]
+    fn stop_nv_read_on_a_tpm() {
+        match std::env::var("TACTIQ_EXPECT_STOP").unwrap().as_str() {
+            "none" => assert!(super::stop_nv_read().is_err()),
+            v => assert_eq!(super::stop_nv_read().unwrap(), u64::from_str_radix(v, 16).unwrap()),
+        }
+    }
+
+    #[test]
+    fn nv_read_response_refusals() {
+        let good = unhex(BOARD_RESP);
+        // a TPM error code: never data
+        let mut e = vec![0x80, 0x01, 0, 0, 0, 10, 0, 0, 0x09, 0x21];
+        assert!(nv_read_response(&e, 8).unwrap_err().contains("0x921"));
+        // length field disagrees with the bytes
+        e = good.clone();
+        e.push(0);
+        assert!(nv_read_response(&e, 8).is_err());
+        // other size than asked
+        assert!(nv_read_response(&good, 4).is_err());
+        // session acknowledgement not the empty one
+        e = good.clone();
+        let n = e.len();
+        e[n - 3] = 0;
+        assert!(nv_read_response(&e, 8).is_err());
+        // cut short
+        assert!(nv_read_response(&good[..9], 8).is_err());
+    }
+
     use super::{
         check_counter_attributes, check_srk_attributes, listing_has, parse_handle,
         parse_nv_attributes, parse_pcr_spec, parse_permanent, public_attributes, same_ak,
