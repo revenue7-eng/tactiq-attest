@@ -34,6 +34,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools tpm2-tools
       - run: cargo build -p anchor
       - run: bash tests/anchor-tpm/run.sh
+      - run: bash tests/stop-read/run.sh
 
   # The registrar is its own workspace (tools/registrar/Cargo.toml), so
   # `cargo test --workspace` above does not reach it.
