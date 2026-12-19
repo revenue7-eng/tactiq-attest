@@ -1,7 +1,12 @@
 # DDR-008: Append-only journals anchored in a TPM extend index
 
-Status: proposed. Not implemented. New record; does not change DDR-004 to
-DDR-007. Amends nothing; it sets a budget that later NV users must fit into.
+Status: accepted, partly implemented. The anchor service, the verifier and
+the receipt are in this repository (#45 to #48, #50, #53, #55, #59) and
+`tests/anchor-tpm/run.sh` holds on swtpm in CI and on a second machine. The
+writers (witness, gateway), the packaging in the OS image, the SELinux
+assertion and the bench board are not done yet; see Shown so far. New
+record; does not change DDR-004 to DDR-007. Amends nothing; it sets a budget
+that later NV users must fit into.
 
 ## Context
 

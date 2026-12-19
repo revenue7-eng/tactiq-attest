@@ -10,7 +10,7 @@ them as `DDR-00N decision M` or `boundary X`.
 | [DDR-005](DDR-005-ak-registration.md) | Registering the AK against the TPM endorsement key | accepted, partly implemented |
 | [DDR-006](DDR-006-epoch-counter-audit-bound.md) | Epoch counter and a bounded audit directory | accepted, implemented |
 | [DDR-007](DDR-007-stop-interval-clock.md) | A stop that held between two receipts, by the TPM clock | accepted, implemented |
-| [DDR-008](DDR-008-journal-anchor.md) | Append-only journals anchored in a TPM extend index | proposed |
+| [DDR-008](DDR-008-journal-anchor.md) | Append-only journals anchored in a TPM extend index | accepted, partly implemented |
 
 DDR-001 to DDR-003 belong to a closed component and are not published here.
 Most comments that cite them also state the decision they rely on, in place.
