@@ -460,3 +460,15 @@ fn inspect_changes_nothing() {
     t.nv.set(NV_INITIAL);
     assert_eq!(inspect(&&t, &ledger).unwrap().seen, Seen::Cleared);
 }
+
+#[test]
+fn serve_takes_only_a_named_tpm_path_and_no_raw_device() {
+    use crate::check_tcti;
+    for bad in [None, Some(""), Some("  "), Some("device"), Some("device:"), Some("device:/dev/tpm0"),
+                Some("device:/dev/tpmrm"), Some("device:/dev/tpmrm0x"), Some("device:/tmp/tpmrm0")] {
+        assert!(check_tcti(bad).is_err(), "{bad:?} accepted");
+    }
+    for good in ["device:/dev/tpmrm0", "device:/dev/tpmrm1", "swtpm:host=127.0.0.1,port=2321", "tabrmd"] {
+        assert!(check_tcti(Some(good)).is_ok(), "{good} refused");
+    }
+}

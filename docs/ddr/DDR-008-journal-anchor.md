@@ -519,6 +519,7 @@ requests that added them).
 | 7, 9, 10, 12, 14 to 18 | `crates/anchor/src/tests.rs` | the service on a fake TPM |
 | 9, 10, 14, 15, 16, 17 | `tests/anchor-tpm/run.sh` (CI job `anchor-tpm`) | the service on swtpm, through its socket |
 | decision 1: beside the bootloader's floor index; a seal in lockout | the same script | the service on swtpm |
+| decision 6: `serve` runs only on a named TPM path, and a device only through the kernel resource manager | the same script, and `crates/anchor/src/tests.rs` | the service on swtpm; the check alone |
 
 Not yet: test 6 and the writers' halves of 10 and 12 (the witness and the
 gateway, tactiq-edge); test 19, which is the gateway's alone, and the board

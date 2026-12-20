@@ -215,7 +215,33 @@ fn peer_uid(s: &UnixStream) -> Result<u32, String> {
     Ok(cred.uid)
 }
 
+/// The TPM path `serve` runs on, refused unless it is named and, where it is
+/// a device, is the kernel resource manager (`/dev/tpmrmN`). Through the
+/// raw device a tool killed mid-command leaves its session or object in the
+/// TPM; a few of those and the TPM refuses every user, tactiq-stop included,
+/// and a fault of this service must not reach the stop service (decision
+/// 6). No default is taken: tpm2-tools would pick one on its own.
+pub(crate) fn check_tcti(v: Option<&str>) -> Result<(), String> {
+    let v = v.unwrap_or("").trim();
+    if v.is_empty() {
+        return Err("TPM2TOOLS_TCTI is not set; serve takes no default (device:/dev/tpmrm0 on a device)".into());
+    }
+    let (name, conf) = v.split_once(':').unwrap_or((v, ""));
+    if name == "device" {
+        let rm = conf
+            .strip_prefix("/dev/tpmrm")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !rm {
+            return Err(format!(
+                "TPM2TOOLS_TCTI={v} is not the kernel resource manager; use device:/dev/tpmrm0"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn serve() -> Result<(), String> {
+    check_tcti(std::env::var("TPM2TOOLS_TCTI").ok().as_deref())?;
     for l in verify_indexes()? {
         eprintln!("tactiq-anchor: index {l}");
     }

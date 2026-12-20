@@ -95,6 +95,16 @@ attrs=$(tpm2_nvreadpublic 0x150001a | sed -n '/attributes:/,/value:/s/.*value: /
 expect "anchor index defined, not yet written"   "0x2040044" "$attrs"
 expect "check on an empty ledger"                "ledger expects   $ZERO" "$("$bin" check | grep 'ledger expects')"
 
+echo "== the TPM path serve is given"
+# Without the kernel resource manager a tool killed mid-command leaves a
+# session or object in the TPM; a few of those and the TPM refuses every
+# user, tactiq-stop included (decision 6). serve takes no default.
+tcti_once() { env "$@" timeout 10 "$bin" serve 2>&1 > /dev/null | tail -n 1; }
+has    "serve refuses without TPM2TOOLS_TCTI"    "TPM2TOOLS_TCTI is not set" "$(tcti_once -u TPM2TOOLS_TCTI)"
+has    "serve refuses it empty"                  "TPM2TOOLS_TCTI is not set" "$(tcti_once TPM2TOOLS_TCTI=)"
+has    "serve refuses the device without the resource manager" "not the kernel resource manager" "$(tcti_once TPM2TOOLS_TCTI=device:/dev/tpm0)"
+has    "serve refuses device with no path"       "not the kernel resource manager" "$(tcti_once TPM2TOOLS_TCTI=device)"
+
 echo "== through the socket"
 serve_start
 H1=$(h witness-line-1)
