@@ -4,6 +4,9 @@ Answers of `tactiq-stop` from a Radxa ROCK 5A bench board, `TACTIQ-BENCH-001`,
 and everything needed to check them away from the device, offline, without
 trusting this repository's word for the key.
 
+An AI agent that checks this sample for you follows `AGENTS.md` in this
+directory: the same steps, with expected output and rules for its report.
+
 There are two, made on two versions of the stop counter. `cnt` (2 November
 2026) is the current one and is checked with the verifier on `main`. `loto3`
 (28 October 2026) was made before the counter moved off the TPM owner
@@ -100,12 +103,22 @@ You need Rust, OpenSSL and tpm2-tools (for the release script only).
    Exit 0 is stopped on the TPM's counter in an answer to this nonce; 3 is
    stopped on the stop service's word (even counter, no release found); 4 is
    stopped without a nonce (a 403 body, which proves what was said, not
-   when); 2 running; 1 refused. Only 0 is the claim this sample makes.
+   when); 2 running; 1 refused (the receipt was checked and is false); 5 not
+   checked (the check did not run: a missing receipt file, AK or PCR
+   reference, or wrong arguments). Only 0 is the claim this sample makes.
 
 4. The check must be able to fail. Each of these gives `VERDICT REFUSED`:
    another nonce (`--nonce $(tools/stop-verify/target/release/tactiq-stop-verify nonce)`),
    the other slot (`--slot A`), another device id, or one byte of the receipt
-   changed.
+   changed. `three-samples.sh` runs the true receipt, the receipt with one
+   byte changed and a missing receipt, and requires three different
+   verdicts:
+
+   ```
+   AK=ak.pub bash docs/stop-sample/three-samples.sh
+   ```
+
+   Expected last line: `three-samples: PASS`.
 
 ## The earlier receipt
 
