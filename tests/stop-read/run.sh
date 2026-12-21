@@ -6,14 +6,10 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 tmp=$(mktemp -d); state="$tmp/swtpm"; mkdir -p "$state"
-port=$((21000 + RANDOM % 20000))
 cleanup() { kill "$(cat "$state/pid" 2> /dev/null)" 2> /dev/null; rm -rf "$tmp"; }
 trap cleanup EXIT
-swtpm socket --tpm2 --tpmstate dir="$state" --server type=tcp,port="$port" \
-  --ctrl type=tcp,port=$((port + 1)) --flags not-need-init,startup-clear \
-  --daemon --pid file="$state/pid" || exit 2
-sleep 1
-export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$port"
+. tests/lib/swtpm.sh || exit 2
+swtpm_start "$state" || exit 2
 cargo test -q -p attest-tpm --no-run 2> /dev/null || exit 2
 
 fail=0

@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools tpm2-tools
       - run: cargo build -p anchor
+      - run: bash tests/lib/swtpm-test.sh
       - run: bash tests/anchor-tpm/run.sh
       - run: bash tests/stop-read/run.sh
 

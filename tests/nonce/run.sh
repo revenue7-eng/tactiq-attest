@@ -18,13 +18,9 @@ verify="$here/tools/envelope-verify/target/debug/tactiq-envelope-verify"
 [ -x "$verify" ] || { echo "build first: cargo build --manifest-path tools/envelope-verify/Cargo.toml"; exit 2; }
 
 tmp=$(mktemp -d); state="$tmp/swtpm"; mkdir -p "$state"
-port=$((21000 + RANDOM % 20000))
 trap 'kill "$(cat "$state/pid" 2>/dev/null)" 2>/dev/null; rm -rf "$tmp"' EXIT
-swtpm socket --tpm2 --tpmstate dir="$state" --server type=tcp,port="$port" \
-  --ctrl type=tcp,port=$((port + 1)) --flags not-need-init,startup-clear \
-  --daemon --pid file="$state/pid" || exit 2
-sleep 1
-export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$port"
+. "$here/tests/lib/swtpm.sh" || exit 2
+swtpm_start "$state" || exit 2
 export TACTIQ_KEYS_DIR="$tmp/keys" TACTIQ_WORK_DIR="$tmp/work" TACTIQ_OUT_DIR="$tmp/out"
 export TACTIQ_PCR_SPEC="sha256:0,1,2,3,4,5,6,7,8,9"
 mkdir -p "$tmp/work" "$tmp/out"

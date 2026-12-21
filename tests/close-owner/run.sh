@@ -14,13 +14,9 @@ agent="$here/target/debug/tactiq-agent"
 close=1; [ "${1:-}" = "--no-close" ] && close=0
 
 tmp=$(mktemp -d); state="$tmp/swtpm"; mkdir -p "$state"
-port=$((21000 + RANDOM % 20000))
 trap 'kill "$(cat "$state/pid" 2>/dev/null)" 2>/dev/null; rm -rf "$tmp"' EXIT
-swtpm socket --tpm2 --tpmstate dir="$state" --server type=tcp,port="$port" \
-  --ctrl type=tcp,port=$((port + 1)) --flags not-need-init,startup-clear \
-  --daemon --pid file="$state/pid" || exit 2
-sleep 1
-export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$port"
+. "$here/tests/lib/swtpm.sh" || exit 2
+swtpm_start "$state" || exit 2
 export TACTIQ_KEYS_DIR="$tmp/keys" TACTIQ_WORK_DIR="$tmp/work" TACTIQ_OUT_DIR="$tmp/out"
 mkdir -p "$tmp/work" "$tmp/out" "$tmp/s"
 cd "$tmp/s"
