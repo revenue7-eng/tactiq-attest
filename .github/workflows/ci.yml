@@ -50,6 +50,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --manifest-path tools/stop-verify/Cargo.toml
+      - run: bash tests/stop-sample/run.sh
   # The single-envelope verifier is its own workspace too.
   envelope-verify:
     runs-on: ubuntu-latest
