@@ -21,3 +21,17 @@ fn a_receipt_past_the_limit_is_refused_unread() {
     assert_eq!(out.status.code(), Some(1));
     assert!(err.contains("larger than"), "{err}");
 }
+
+/// A receipt file that is not there leaves the check not done (exit 5),
+/// which is not a refusal of a receipt (exit 1).
+#[test]
+fn a_missing_receipt_is_not_checked() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tactiq-stop-verify"))
+        .args(["check", "/nonexistent/receipt.tqsr", "--ak", "/nonexistent/ak.pub"])
+        .args(["--device", "rock5a-swtpm-01", "--pcr-ref", "/nonexistent/ref.json", "--no-nonce"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    assert!(stdout.contains("VERDICT     NOT CHECKED"), "{stdout}");
+}

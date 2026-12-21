@@ -34,8 +34,12 @@
 //! service would let calls through once a release appears, without the counter
 //! moving. 4: stopped, but no nonce (a 403 body): it proves what was said, not
 //! when, so an old body passes as well as a new one. 2 verified and running,
-//! 1 refused. A script that tests for 0 accepts only the strongest claim.
-//! `interval`: 0 the stop held, 1 refused.
+//! 1 refused: the receipt was checked and is not what it claims. 5 not
+//! checked: the check did not run because of the verifier's own inputs
+//! (arguments, AK file, PCR reference, a receipt file that cannot be read),
+//! so nothing is known about the receipt. A script that tests for 0 accepts
+//! only the strongest claim.
+//! `interval`: 0 the stop held, 1 refused, 5 not checked.
 
 use std::fs;
 use std::process::ExitCode;
@@ -53,17 +57,46 @@ const SHA256: u16 = 0x000B;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
-        Some("nonce") if args.len() == 1 => nonce().map(|()| 0),
+        Some("nonce") if args.len() == 1 => nonce().map(|()| 0).map_err(Fail::NotChecked),
         Some("check") => check(&args[1..]),
         Some("interval") => interval(&args[1..]),
-        _ => Err(USAGE.into()),
+        _ => Err(Fail::NotChecked(USAGE.into())),
     };
+    ExitCode::from(outcome(r))
+}
+
+/// Why a check gave no verdict on the device. `Refused`: the receipt was
+/// checked and is not what it claims (signature, format, nonce, PCRs,
+/// device, size). `NotChecked`: the check did not run, because of the
+/// verifier's own inputs (arguments, the AK file, the PCR reference, a
+/// receipt file that cannot be read); nothing is known about the receipt.
+#[derive(Debug)]
+enum Fail {
+    Refused(String),
+    NotChecked(String),
+}
+
+/// Errors of the receipt check itself are refusals.
+impl From<String> for Fail {
+    fn from(e: String) -> Self {
+        Fail::Refused(e)
+    }
+}
+
+/// Exit status for a result of `check`, `interval` or `nonce`, printing the
+/// verdict line for a failure: 1 refused, 5 not checked.
+fn outcome(r: Result<u8, Fail>) -> u8 {
     match r {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
+        Ok(code) => code,
+        Err(Fail::Refused(e)) => {
             eprintln!("tactiq-stop-verify: {e}");
             println!("VERDICT     REFUSED");
-            ExitCode::from(1)
+            1
+        }
+        Err(Fail::NotChecked(e)) => {
+            eprintln!("tactiq-stop-verify: {e}");
+            println!("VERDICT     NOT CHECKED");
+            5
         }
     }
 }
@@ -84,6 +117,21 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     f.take(INPUT_MAX + 1).read_to_end(&mut b).map_err(|e| format!("read {path}: {e}"))?;
     if b.len() as u64 > INPUT_MAX {
         return Err(format!("read {path}: larger than {INPUT_MAX} bytes"));
+    }
+    Ok(b)
+}
+
+/// A receipt is read like any input, but its size is a property of the
+/// evidence: a receipt past INPUT_MAX is refused, while a receipt file that
+/// cannot be opened or read leaves the check not done.
+fn read_receipt(path: &str) -> Result<Vec<u8>, Fail> {
+    use std::io::Read;
+    let nc = |e: std::io::Error| Fail::NotChecked(format!("read {path}: {e}"));
+    let f = fs::File::open(path).map_err(nc)?;
+    let mut b = Vec::new();
+    f.take(INPUT_MAX + 1).read_to_end(&mut b).map_err(nc)?;
+    if b.len() as u64 > INPUT_MAX {
+        return Err(Fail::Refused(format!("read {path}: larger than {INPUT_MAX} bytes")));
     }
     Ok(b)
 }
@@ -152,14 +200,15 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
     })
 }
 
-fn check(a: &[String]) -> Result<u8, String> {
-    let o = opts(a)?;
-    let receipt = read(o.receipt)?;
-    let ak_bytes = read(o.ak)?;
-    let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| format!("{}: {e}", o.ak))?;
-    let ref_text = read_text(o.pcr_ref)?;
-    let (composite, ref_note) = reference_composite(&ref_text, o.slot)?;
-    let device_id = device_id(o.device)?;
+fn check(a: &[String]) -> Result<u8, Fail> {
+    let nc = Fail::NotChecked;
+    let o = opts(a).map_err(nc)?;
+    let receipt = read_receipt(o.receipt)?;
+    let ak_bytes = read(o.ak).map_err(nc)?;
+    let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| nc(format!("{}: {e}", o.ak)))?;
+    let ref_text = read_text(o.pcr_ref).map_err(nc)?;
+    let (composite, ref_note) = reference_composite(&ref_text, o.slot).map_err(nc)?;
+    let device_id = device_id(o.device).map_err(nc)?;
 
     let f = verify_stop_receipt(
         &receipt,
@@ -220,43 +269,18 @@ fn verdict(basis: StopBasis, fresh: bool) -> (&'static str, u8) {
     }
 }
 
-fn interval(a: &[String]) -> Result<u8, String> {
+fn interval(a: &[String]) -> Result<u8, Fail> {
     let (first, second) = match (a.first(), a.get(1)) {
         (Some(f), Some(s)) if !f.starts_with("--") && !s.starts_with("--") => (f.as_str(), s.as_str()),
-        _ => return Err(USAGE.into()),
+        _ => return Err(Fail::NotChecked(USAGE.into())),
     };
-    let (mut ak, mut device, mut pcr_ref, mut slot, mut n1, mut n2) = (None, None, None, None, None, None);
-    let mut i = 2;
-    while i < a.len() {
-        let val = a.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", a[i]))?;
-        match a[i].as_str() {
-            "--ak" => ak = Some(val),
-            "--device" => device = Some(val),
-            "--pcr-ref" => pcr_ref = Some(val),
-            "--slot" => slot = Some(val),
-            "--nonce-first" => n1 = Some(unhex(val)?),
-            "--nonce-second" => n2 = Some(unhex(val)?),
-            other => return Err(format!("unknown option {other}\n{USAGE}")),
-        }
-        i += 2;
-    }
-    let (n1, n2) = (n1.ok_or("--nonce-first is required")?, n2.ok_or("--nonce-second is required")?);
-    for (n, name) in [(&n1, "--nonce-first"), (&n2, "--nonce-second")] {
-        if n.len() < NONCE_MIN || n.len() > NONCE_MAX {
-            return Err(format!("{name}: {} bytes, must be {NONCE_MIN}..={NONCE_MAX}", n.len()));
-        }
-    }
-    let (ak_path, pcr_path) = (ak.ok_or("--ak is required")?, pcr_ref.ok_or("--pcr-ref is required")?);
-    let device = device.ok_or("--device is required")?;
-    let r1 = read(first)?;
-    let r2 = read(second)?;
-    let ak_bytes = read(ak_path)?;
-    let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| format!("{ak_path}: {e}"))?;
-    let ref_text = read_text(pcr_path)?;
-    let (composite, ref_note) = reference_composite(&ref_text, slot)?;
+    let IntervalInputs { ak, composite, ref_note, n1, n2, device, device_id, pcr_path } =
+        interval_inputs(&a[2..]).map_err(Fail::NotChecked)?;
+    let r1 = read_receipt(first)?;
+    let r2 = read_receipt(second)?;
     let t = StopTrust {
         ak: &ak,
-        device_id: device_id(device)?,
+        device_id,
         pcr_selection: encode_pcr_selection(SHA256, BITMAP),
         pcr_composite: composite,
         nonce: None,
@@ -278,6 +302,50 @@ fn interval(a: &[String]) -> Result<u8, String> {
     println!("not shown   that no command reached a process: that is an observation of the process, not of this device");
     println!("VERDICT     HELD");
     Ok(0)
+}
+
+/// The verifier's own inputs of `interval`; an error here means not checked.
+struct IntervalInputs<'a> {
+    ak: AkKey,
+    composite: [u8; 32],
+    ref_note: String,
+    n1: Vec<u8>,
+    n2: Vec<u8>,
+    device: &'a str,
+    device_id: [u8; DEVICE_ID_LEN],
+    pcr_path: &'a str,
+}
+
+fn interval_inputs(a: &[String]) -> Result<IntervalInputs<'_>, String> {
+    let (mut ak, mut device, mut pcr_ref, mut slot, mut n1, mut n2) = (None, None, None, None, None, None);
+    let mut i = 0;
+    while i < a.len() {
+        let val = a.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", a[i]))?;
+        match a[i].as_str() {
+            "--ak" => ak = Some(val),
+            "--device" => device = Some(val),
+            "--pcr-ref" => pcr_ref = Some(val),
+            "--slot" => slot = Some(val),
+            "--nonce-first" => n1 = Some(unhex(val)?),
+            "--nonce-second" => n2 = Some(unhex(val)?),
+            other => return Err(format!("unknown option {other}\n{USAGE}")),
+        }
+        i += 2;
+    }
+    let (n1, n2) = (n1.ok_or("--nonce-first is required")?, n2.ok_or("--nonce-second is required")?);
+    for (n, name) in [(&n1, "--nonce-first"), (&n2, "--nonce-second")] {
+        if n.len() < NONCE_MIN || n.len() > NONCE_MAX {
+            return Err(format!("{name}: {} bytes, must be {NONCE_MIN}..={NONCE_MAX}", n.len()));
+        }
+    }
+    let (ak_path, pcr_path) = (ak.ok_or("--ak is required")?, pcr_ref.ok_or("--pcr-ref is required")?);
+    let device = device.ok_or("--device is required")?;
+    let ak_bytes = read(ak_path)?;
+    let ak = AkKey::from_tpm2b_public(&ak_bytes).map_err(|e| format!("{ak_path}: {e}"))?;
+    let ref_text = read_text(pcr_path)?;
+    let (composite, ref_note) = reference_composite(&ref_text, slot)?;
+    let device_id = device_id(device)?;
+    Ok(IntervalInputs { ak, composite, ref_note, n1, n2, device, device_id, pcr_path })
 }
 
 /// SHA-256 over the reference values of PCR 0, 1 and 8, in that order: what
@@ -415,6 +483,37 @@ mod tests {
                 assert_eq!(code == 0, b == StopBasis::Counter && fresh, "{b:?} fresh={fresh}");
             }
         }
+    }
+
+    /// A check that could not run is not a refusal of the receipt: an agent
+    /// or a script must tell "this receipt is false" from "nothing was checked".
+    #[test]
+    fn a_check_that_did_not_run_is_not_a_refusal() {
+        let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/attest-appraise/tests/fixtures/stop/");
+        let pcr = std::env::temp_dir().join(format!("stop-verify-pcr-{}-nc.json", std::process::id()));
+        fs::write(&pcr, doc(&format!("\"{ZERO}\""))).unwrap();
+        let pcr = pcr.to_string_lossy().into_owned();
+        let args = |receipt: &str, ak: &str| -> Vec<String> {
+            [receipt, "--ak", ak, "--device", "TACTIQ-SWTPM-01", "--pcr-ref", &pcr, "--nonce", N1]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let good = format!("{fx}odd-stopped.tqsr");
+        let ak = format!("{fx}ak.pub");
+        assert_eq!(outcome(check(&args(&good, &ak))), 0);
+        // one byte of the receipt changed: a false receipt
+        let mut b = fs::read(&good).unwrap();
+        let k = b.len() - 40;
+        b[k] ^= 1;
+        let bad = std::env::temp_dir().join(format!("stop-verify-bad-{}.tqsr", std::process::id()));
+        fs::write(&bad, &b).unwrap();
+        assert_eq!(outcome(check(&args(&bad.to_string_lossy(), &ak))), 1);
+        // nothing to check with, or nothing to check
+        assert_eq!(outcome(check(&args(&good, "/nonexistent/ak.pub"))), 5);
+        assert_eq!(outcome(check(&args("/nonexistent/receipt.tqsr", &ak))), 5);
+        assert_eq!(outcome(check(&[good.clone(), "--ak".into(), ak.clone()])), 5);
+        fs::remove_file(&bad).ok();
     }
 
     #[test]
