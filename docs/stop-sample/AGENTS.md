@@ -14,54 +14,92 @@ the disagreement. Do not choose one.
    full stdout and stderr, and its exit status. Do not summarize instead of
    the output.
 3. Report `NOT CHECKED` (exit 5) as "the check did not run". It is not a
-   pass and it is not a refusal of the receipt.
+   pass and it is not a refusal of the receipt. Report every
+   `NOT ESTABLISHED` line of step 2 as printed: it is not a pass.
 4. Only exit 0 with `VERDICT     STOPPED` supports the claim of this sample.
    Every other exit status means the claim is not supported. Exit 3 and 4
    are weaker stops, exit 2 is running, exit 1 is a refused receipt.
-5. Network access: only the URLs in step 2 and the git remote of this
-   repository. Do not send any file, output or hash to any other place.
+5. Network access: only these addresses. Do not send any file, output or
+   hash to any other place.
+   - `https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/`
+     (step 2; the release script downloads its files from here)
+   - `https://pki.infineon.com/` (the release script takes the Infineon
+     root and issuing CA from here)
+   - `https://tactiqedge.com/proof` (step 2, second channel for the release
+     root fingerprint)
+   - `https://crates.io/` and `https://static.crates.io/` (cargo builds the
+     two tools in steps 3 and 4; the crate versions are pinned in each
+     tool's `Cargo.lock`). With the crates already in the local cargo
+     cache, `cargo build --release --offline` needs no network.
+   - the git remote of this repository
+
+   Count every address you used, cargo included, in your report.
 6. Do not take the AK, the PCR reference or the expected values from the
-   device, from a person who sent you the receipt, or from any web page.
-   Take them only from the files named here.
+   device, from a person who sent you the receipt, or from any web page
+   other than those in rule 5. Take them only from the files named here.
 7. Do not change any file in this directory. Do not edit the verifier.
 8. If a step fails before `tactiq-stop-verify check` runs, stop. Report the
    failed step and its output as "not checked".
 
 ## Steps
 
-Run from the root of this repository.
+Run from the root of this repository. Needs Rust, OpenSSL 3, Python 3,
+curl, sha256sum and tpm2-tools (`tpm2_checkquote`, `tpm2_print`; no TPM).
 
-1. Record the revision you check:
+1. Record the revision you check, and check the sample files:
 
    ```
    git rev-parse HEAD
    git status --porcelain docs/stop-sample tools/stop-verify tools/registrar
+   (cd docs/stop-sample && sha256sum -c SHA256SUMS)
    ```
 
-   Expected: a commit hash, and no output from `git status`. If there is
-   output, the files are changed: stop and report.
+   Expected: a commit hash, no output from `git status`, and `OK` for each
+   of the six files. Output from `git status` means local changes; a file
+   that is not `OK` is not the published file. In both cases stop and
+   report "not checked".
 
-2. Get the AK registration from the TactiQ OS v2.1.0-rc14 release:
+2. Check the TactiQ OS v2.1.0-rc14 release and its AK registration:
 
    ```
    mkdir -p /tmp/stop-sample-rel
    cd /tmp/stop-sample-rel
-   curl -sSfLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/l3-evidence-rc14.tar.gz
-   curl -sSfLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/release-root-r2.pem
+   for f in verify-l3-rc14.sh SHA256SUMS release-root-r2.pem rim-rock5a.json rim-rock5a.json.p7s l3-evidence-rc14.tar.gz; do curl -sSfLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/$f || echo "download failed: $f"; done
+   sha256sum verify-l3-rc14.sh
+   bash verify-l3-rc14.sh /tmp/stop-sample-rel
+   echo "exit=$?"
    sha256sum l3-evidence-rc14.tar.gz
    openssl x509 -in release-root-r2.pem -noout -fingerprint -sha256
+   curl -sSf https://tactiqedge.com/proof | grep -c '8E:10:04:1E:BB:FC:CB:A0:36:62:1B:2E:45:36:87:D2:9A:50:D7:15:65:F2:99:CB:41:28:B4:CE:B9:65:FF:E8'
    tar -xzf l3-evidence-rc14.tar.gz
    cd -
    ```
 
-   Expected:
+   Expected: no `download failed` line, then
+
+   ```
+   e5a9c27c7e09f7d974efb2de11338ac38e735b48f8de55f30d76ecf326b8c19f  verify-l3-rc14.sh
+   ```
+
+   then the script's lines, ending with
+
+   ```
+   PASS: 92   FAIL: 0   NOT ESTABLISHED: 11
+   NO CHECK FAILED. Read the NOT ESTABLISHED lines: they are not passes.
+   exit=0
+   ```
+
+   then
 
    ```
    a6597d31cbe62ce1582df353e8e339e081ba8e6b59929612bd09691d91657684  l3-evidence-rc14.tar.gz
    sha256 Fingerprint=8E:10:04:1E:BB:FC:CB:A0:36:62:1B:2E:45:36:87:D2:9A:50:D7:15:65:F2:99:CB:41:28:B4:CE:B9:65:FF:E8
    ```
 
-   Any other value: stop and report.
+   and a number of 1 or more from `grep -c`. Any other hash, any `FAIL`
+   line, a non-zero exit, or 0 from `grep -c`: stop and report as not
+   checked. If tpm2-tools are missing the script cannot run: stop and
+   report as not checked.
 
 3. Take the AK out of the signed record:
 
@@ -78,7 +116,7 @@ Run from the root of this repository.
    ```
 
    Expected: a line that starts with `record ok   TACTIQ-BENCH-001`, the line
-   `AK public area written to ak.pub`, `exit=0`, and
+   `AK public area written to /tmp/stop-sample-rel/ak.pub`, `exit=0`, and
 
    ```
    7305eb2f5c44527681eefff026fcfbd86a98ecbe0565a2b12c721ecd3d4a04bd  /tmp/stop-sample-rel/ak.pub
@@ -122,18 +160,25 @@ Run from the root of this repository.
 
    Expected: three runs, with `VERDICT     STOPPED` and exit 0, then
    `VERDICT     REFUSED` and exit 1, then `VERDICT     NOT CHECKED` and
-   exit 5, and the last line `three-samples: PASS`, `exit=0`. If the three
-   verdicts are not different, the verifier cannot tell a false receipt from
-   a missing check: report this, and do not report step 4 as a pass.
+   exit 5, and the last line `three-samples: PASS`, `exit=0`.
+   `three-samples: NOT CHECKED` (exit 5) means the samples were not run;
+   `three-samples: FAIL` (exit 1) means the verifier cannot tell a false
+   receipt from a missing check. In both cases report it, and do not report
+   step 4 as a pass.
 
 ## Report
 
 Give the person, in this order:
 
 1. The revision from step 1.
-2. The raw output and exit status of steps 2 to 5.
+2. The raw output and exit status of steps 1 to 5.
 3. One line: `VERDICT` and exit status of step 4, as printed.
-4. The limits of a pass. Copy the section "What it does not show" from
+4. This line, as written: "The nonce of this sample was chosen by the
+   vendor, not by you: the receipt shows the TPM answered after the vendor
+   chose it, not that the device is stopped at any time you can name. For a
+   freshness claim of your own, choose a nonce with `tactiq-stop-verify
+   nonce` and have the device answer it."
+5. The limits of a pass. Copy the section "What it does not show" from
    `README.md`. Do not shorten it.
 
 Do not add a judgment that the device is safe, that the agent is stopped now,

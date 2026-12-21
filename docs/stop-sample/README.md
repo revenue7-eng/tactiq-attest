@@ -27,7 +27,8 @@ two TPM signatures, and the check runs on the verifier's machine.
 | `pcr-ref-cnt-20261102.json` | The expected PCR values of the build that answered (development image `cnt`, built from tactiq-os `8fa65ff`, merged as `c48a8cb`, with tactiq-attest `101b7a7`, slot B), made by `mk-pcr-reference.py`. |
 | `nonce-loto3.txt`, `receipt-loto3.tqsr`, `pcr-ref-op1-20261028.json` | The earlier receipt, the same kinds of file (development image `op1`, slot A). |
 
-sha256:
+sha256, also in `SHA256SUMS` in this directory
+(`cd docs/stop-sample && sha256sum -c SHA256SUMS`):
 
 ```
 9dc5c0c669937473a7e431794f0576f44585ed5939ed935fb4ee6cf19fba783a  receipt-cnt-20261102.tqsr
@@ -38,51 +39,68 @@ sha256:
 6aa5396063dc414c4f23a0a2e305076ca6c1a7138be5aa3e500b1ef4187933f5  pcr-ref-op1-20261028.json
 ```
 
+These hashes are in this repository, next to the files they name: they
+catch a file changed without its hash, not a change made to both. A receipt
+changed together with its hash is still refused by the verifier in step 3.
+
 The AK is not in this directory. You take it from the device's signed
 registration record, published with TactiQ OS v2.1.0-rc14.
 
 ## Run it
 
-You need Rust, OpenSSL and tpm2-tools (for the release script only).
+You need Rust, OpenSSL 3, Python 3, curl, sha256sum and tpm2-tools (for
+the release script; no TPM). Run the steps from the root of this repository. Network: the GitHub
+release, pki.infineon.com, tactiqedge.com/proof, and crates.io for the
+cargo builds (versions pinned in `Cargo.lock`).
 
 1. The AK registration, from the release:
 
    ```
-   curl -sSLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/verify-l3-rc14.sh
-   bash verify-l3-rc14.sh
+   mkdir -p /tmp/stop-sample-rel && cd /tmp/stop-sample-rel
+   for f in verify-l3-rc14.sh SHA256SUMS release-root-r2.pem rim-rock5a.json rim-rock5a.json.p7s l3-evidence-rc14.tar.gz; do curl -sSfLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/$f || echo "download failed: $f"; done
+   sha256sum verify-l3-rc14.sh
+   bash verify-l3-rc14.sh /tmp/stop-sample-rel
+   sha256sum l3-evidence-rc14.tar.gz
    ```
 
-   The script downloads the release files, checks them against the release
-   `SHA256SUMS` and checks the registration record's signature, the EK chain
-   to Infineon and the AK name in the record. Expect `FAIL: 0`. The lines
-   that matter here are `record CMS`, `record signer is the leaf` and
-   `AK name equals record`.
+   The script is `e5a9c27c7e09f7d974efb2de11338ac38e735b48f8de55f30d76ecf326b8c19f`.
+   Given the directory, it reads the release files from it (without one
+   it downloads them to a temporary directory and removes it), checks them
+   against the release `SHA256SUMS`, takes the Infineon root and issuing CA from
+   pki.infineon.com, and checks the registration record's signature, the EK
+   chain to Infineon and the AK name in the record. Expect
+   `PASS: 92   FAIL: 0   NOT ESTABLISHED: 11`. The lines that matter here
+   are `record CMS`, `record signer is the leaf` and `AK name equals
+   record`; the `NOT ESTABLISHED` lines are not passes. The archive is
+   `a6597d31cbe62ce1582df353e8e339e081ba8e6b59929612bd09691d91657684`.
 
 2. The AK public area, out of the signed record:
 
    ```
-   curl -sSLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/l3-evidence-rc14.tar.gz
-   curl -sSLO https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc14/release-root-r2.pem
    tar -xzf l3-evidence-rc14.tar.gz
+   cd -
    (cd tools/registrar && cargo build --release)
    tools/registrar/target/release/tactiq-registrar verify \
-     --record l3-evidence-rc14/registration-TACTIQ-BENCH-001-rc14.json \
-     --root l3-evidence-rc14/infineon-root.crt \
-     --sig l3-evidence-rc14/registration-TACTIQ-BENCH-001-rc14.json.p7s \
-     --release-root release-root-r2.pem \
-     --emit-ak ak.pub
+     --record /tmp/stop-sample-rel/l3-evidence-rc14/registration-TACTIQ-BENCH-001-rc14.json \
+     --root /tmp/stop-sample-rel/l3-evidence-rc14/infineon-root.crt \
+     --sig /tmp/stop-sample-rel/l3-evidence-rc14/registration-TACTIQ-BENCH-001-rc14.json.p7s \
+     --release-root /tmp/stop-sample-rel/release-root-r2.pem \
+     --emit-ak /tmp/stop-sample-rel/ak.pub
    ```
 
    `release-root-r2.pem` must have the sha256 fingerprint
    `8E:10:04:1E:BB:FC:CB:A0:36:62:1B:2E:45:36:87:D2:9A:50:D7:15:65:F2:99:CB:41:28:B4:CE:B9:65:FF:E8`
-   (`openssl x509 -in release-root-r2.pem -noout -fingerprint -sha256`).
+   (`openssl x509 -in /tmp/stop-sample-rel/release-root-r2.pem -noout -fingerprint -sha256`).
+   The same fingerprint is published at https://tactiqedge.com/proof, a
+   channel other than GitHub; compare it there too. The AK file is
+   `7305eb2f5c44527681eefff026fcfbd86a98ecbe0565a2b12c721ecd3d4a04bd`.
 
 3. The receipt:
 
    ```
    (cd tools/stop-verify && cargo build --release)
    tools/stop-verify/target/release/tactiq-stop-verify check docs/stop-sample/receipt-cnt-20261102.tqsr \
-     --ak ak.pub --device TACTIQ-BENCH-001 \
+     --ak /tmp/stop-sample-rel/ak.pub --device TACTIQ-BENCH-001 \
      --pcr-ref docs/stop-sample/pcr-ref-cnt-20261102.json --slot B \
      --nonce $(cat docs/stop-sample/nonce-cnt-20261102.txt)
    ```
@@ -90,8 +108,10 @@ You need Rust, OpenSSL and tpm2-tools (for the release script only).
    Expected:
 
    ```
+   receipt     docs/stop-sample/receipt-cnt-20261102.tqsr (650 bytes)
+   device      TACTIQ-BENCH-001
    ak          name 000b35c0941662473b6dc78ce636d83dfcaf1bbdfa68bb69121dd9b3c0b414df0a0a
-   build       PCR 0, 1, 8 equal to pcr-ref-cnt-20261102.json, slot B
+   build       PCR 0, 1, 8 equal to docs/stop-sample/pcr-ref-cnt-20261102.json, slot B
    fresh       yes: answers nonce a652bb3f03696b4888dac0caa71d53ed726f203733fa06cb78f2b5f519ba9f44
    kind        status answer
    counter     8145 (odd), read and signed by the TPM
@@ -110,15 +130,17 @@ You need Rust, OpenSSL and tpm2-tools (for the release script only).
 4. The check must be able to fail. Each of these gives `VERDICT REFUSED`:
    another nonce (`--nonce $(tools/stop-verify/target/release/tactiq-stop-verify nonce)`),
    the other slot (`--slot A`), another device id, or one byte of the receipt
-   changed. `three-samples.sh` runs the true receipt, the receipt with one
-   byte changed and a missing receipt, and requires three different
-   verdicts:
+   changed. `three-samples.sh` runs the published receipt, the published
+   receipt with one byte changed and a missing receipt, and requires three
+   different verdicts:
 
    ```
-   AK=ak.pub bash docs/stop-sample/three-samples.sh
+   AK=/tmp/stop-sample-rel/ak.pub bash docs/stop-sample/three-samples.sh
    ```
 
-   Expected last line: `three-samples: PASS`.
+   Expected last line: `three-samples: PASS`. It builds the samples only
+   from files whose sha256 equals `SHA256SUMS`; otherwise it prints
+   `three-samples: NOT CHECKED` and exits 5 without running them.
 
 ## The earlier receipt
 
@@ -135,7 +157,7 @@ correct: a receipt is checked with the verifier of the version that made it.
 git worktree add ../tactiq-attest-b9874bf b9874bf
 (cd ../tactiq-attest-b9874bf/tools/stop-verify && cargo build --release)
 ../tactiq-attest-b9874bf/tools/stop-verify/target/release/tactiq-stop-verify check docs/stop-sample/receipt-loto3.tqsr \
-  --ak ak.pub --device TACTIQ-BENCH-001 \
+  --ak /tmp/stop-sample-rel/ak.pub --device TACTIQ-BENCH-001 \
   --pcr-ref docs/stop-sample/pcr-ref-op1-20261028.json --slot A \
   --nonce $(cat docs/stop-sample/nonce-loto3.txt)
 ```
@@ -166,6 +188,15 @@ change cannot take the stop back to an earlier epoch.
 
 ## What it does not show
 
+- **Your own freshness.** The nonce of this sample was chosen by us, not by
+  you. For you, the receipt shows that the TPM answered after we chose that
+  value, not that the device is stopped at any time you can name. For a
+  freshness claim of your own, choose a nonce with `tactiq-stop-verify
+  nonce` and have the device answer it.
+- **The release root, beyond its two channels.** The release root is our own
+  self-signed certificate. Its fingerprint is pinned here and published at
+  https://tactiqedge.com/proof; someone who controls both GitHub and that
+  site can replace both.
 - **When, within the window.** The nonce bounds the start; the end is when the
   receipt reached the verifier. The board has no network and no real-time
   clock, so it went by USB drive, minutes and not seconds, and dates on the
