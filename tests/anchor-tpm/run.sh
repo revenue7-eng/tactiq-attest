@@ -23,18 +23,14 @@ sudo -n -u nobody true 2> /dev/null || {
   echo "needs sudo -u nobody without a password prompt: run 'sudo -v' and start this again"; exit 2; }
 
 tmp=$(mktemp -d); chmod 755 "$tmp"; state="$tmp/swtpm"; mkdir -p "$state"
-port=$((21000 + RANDOM % 20000))
 cleanup() {
   [ -n "${srv:-}" ] && kill "$srv" 2> /dev/null
   kill "$(cat "$state/pid" 2> /dev/null)" 2> /dev/null
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-swtpm socket --tpm2 --tpmstate dir="$state" --server type=tcp,port="$port" \
-  --ctrl type=tcp,port=$((port + 1)) --flags not-need-init,startup-clear \
-  --daemon --pid file="$state/pid" || exit 2
-sleep 1
-export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=$port"
+. "$here/tests/lib/swtpm.sh" || exit 2
+swtpm_start "$state" || exit 2
 export TACTIQ_ANCHOR_DIR="$tmp/data" TACTIQ_ANCHOR_PEERS="$tmp/peers" TACTIQ_ANCHOR_RUN="$tmp/run"
 mkdir -p "$tmp/data" "$tmp/run"; chmod 755 "$tmp/run"
 sock="$tmp/run/anchor.sock"
