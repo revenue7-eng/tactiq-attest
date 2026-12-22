@@ -594,6 +594,26 @@ fn cmd_provision(paths: &Paths, work: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Pauses between the tries of one attestation cycle when a PCR moved between
+/// the read and the quote. They grow because the usual cause is a program
+/// starting, and IMA then measures its libraries one after another. The sum
+/// stays far below the unit's watchdog (WatchdogSec=120 in tactiq-os).
+const PCR_RETRY_WAITS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Whether a quote signs the PCR values that were read for the message: its
+/// `pcrDigest` against SHA-256 of the values, the comparison a verifier makes.
+fn quote_covers(attest: &[u8], pcr_state: &[u8]) -> Result<bool, String> {
+    let q = attest_envelope::tpm::Quote::parse(attest).map_err(|e| format!("quote: {e}"))?;
+    // evidence_digest is plain SHA-256, the hash build_canonical takes too.
+    Ok(q.pcr_digest == attest_envelope::evidence_digest(pcr_state).as_slice())
+}
+
 /// One attestation cycle. Returns the counter value the envelope carries.
 fn cmd_attest(
     paths: &Paths,
@@ -640,31 +660,67 @@ fn cmd_attest(
     // harmless because the verifier requires strictly-greater, not consecutive.
     // Measuring first and allocating after would allow two envelopes to
     // describe different states under one counter value.
-    let counter = alloc.next(work)?;
-    let pcr_state = tpm::pcr_read(pcr_spec, work)?;
+    //
+    // The PCR read and the quote are two TPM commands, and IMA extends PCRs
+    // whenever it measures a file, so a PCR can move between them (#62). The
+    // quote then signs values the message does not name and no verifier
+    // accepts the envelope. Such an envelope is not published: the cycle is
+    // done again with a new counter value, a bounded number of times.
     let selection = encode_pcr_selection(alg_id, bitmap);
+    let mut waits = PCR_RETRY_WAITS.iter();
+    let (counter, stem) = loop {
+        let counter = alloc.next(work)?;
+        let pcr_state = tpm::pcr_read(pcr_spec, work)?;
 
-    let msg = build_canonical(&id, counter, &selection, &pcr_state, &bundle);
-    if msg.len() != MSG_LEN {
-        return Err(format!("built {} bytes, expected {MSG_LEN}", msg.len()));
-    }
+        let msg = build_canonical(&id, counter, &selection, &pcr_state, &bundle);
+        if msg.len() != MSG_LEN {
+            return Err(format!("built {} bytes, expected {MSG_LEN}", msg.len()));
+        }
 
-    let stem = format!("{counter:012}");
-    // The tag file is what `custinel-verify` reads to decide the expected
-    // disposition; a real emission always expects Accept.
-    let tag = format!("{id} counter={counter}\n");
-    // The bundle goes beside the envelope only when it is not empty: the
-    // verifier reads a missing `.bundle` as the empty bundle, which is what an
-    // envelope without a nonce signs.
-    let bundle_file = (!bundle.is_empty()).then_some(bundle.as_slice());
-    publish_envelope(
-        &out,
-        &stem,
-        &msg,
-        bundle_file,
-        tag.as_bytes(),
-        |attest, sig| tpm::quote(&msg, pcr_spec, attest, sig),
-    )?;
+        let stem = format!("{counter:012}");
+        // The tag file is what `custinel-verify` reads to decide the expected
+        // disposition; a real emission always expects Accept.
+        let tag = format!("{id} counter={counter}\n");
+        // The bundle goes beside the envelope only when it is not empty: the
+        // verifier reads a missing `.bundle` as the empty bundle, which is what
+        // an envelope without a nonce signs.
+        let bundle_file = (!bundle.is_empty()).then_some(bundle.as_slice());
+        let mut moved = false;
+        let published = publish_envelope(
+            &out,
+            &stem,
+            &msg,
+            bundle_file,
+            tag.as_bytes(),
+            |attest, sig| {
+                tpm::quote(&msg, pcr_spec, attest, sig)?;
+                let a = fs::read(attest).map_err(|e| format!("read back the quote: {e}"))?;
+                if quote_covers(&a, &pcr_state)? {
+                    return Ok(());
+                }
+                moved = true;
+                Err(format!(
+                    "PCRs changed between the read and the quote, counter {counter} not used"
+                ))
+            },
+        );
+        match published {
+            Ok(()) => break (counter, stem),
+            Err(e) if moved => {
+                eprintln!("tactiq-agent: {e}");
+                match waits.next() {
+                    Some(w) => std::thread::sleep(*w),
+                    None => {
+                        return Err(format!(
+                            "the PCRs did not hold still for one quote in {} tries",
+                            PCR_RETRY_WAITS.len() + 1
+                        ))
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
     println!(
         "attested {id} counter={counter}{} -> {}",
