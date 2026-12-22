@@ -41,7 +41,8 @@ sha256, also in `SHA256SUMS` in this directory
 
 These hashes are in this repository, next to the files they name: they
 catch a file changed without its hash, not a change made to both. A receipt
-changed together with its hash is still refused by the verifier in step 3.
+changed together with its hash is still refused by the verifier in step 3,
+as long as the verifier itself is unchanged.
 
 The AK is not in this directory. You take it from the device's signed
 registration record, published with TactiQ OS v2.1.0-rc14.
@@ -142,6 +143,27 @@ cargo builds (versions pinned in `Cargo.lock`).
    from files whose sha256 equals `SHA256SUMS`; otherwise it prints
    `three-samples: NOT CHECKED` and exits 5 without running them.
 
+## Check it without our verifier
+
+`tactiq-stop-verify` is our program. The steps above tell you what it
+prints, not that it checks what it should: a verifier with a check taken out
+can print the same lines, `three-samples.sh` included. You do not have to
+take its word. The receipt carries two TPM signatures, and OpenSSL checks
+both under the AK of step 2 with none of our code. The layout is documented
+in `crates/attest-stop/src/lib.rs` (receipt, stop record, qualifying data)
+and `crates/attest-envelope/src/lib.rs` (signed message). Check that:
+
+- the quote signature and the `NV_Certify` signature both verify under the AK;
+- `evidence_hash` in the signed message equals the sha256 of the bundle;
+- the quote's qualifying data is
+  sha256(`"tactiq-stop/quote/v1\0"` then the message), and the certify's is
+  sha256(`"tactiq-stop/certify/v1\0"` then the stop record, then the nonce);
+- the certified index name is the stop counter's, and the certified value
+  equals the counter in the message.
+
+`cargo test` in `crates/attest-appraise` runs our tests of the same checks
+against forged receipts. Those tests are ours too.
+
 ## The earlier receipt
 
 `receipt-loto3.tqsr` was made on 28 October 2026 with the stop counter of
@@ -175,7 +197,9 @@ change cannot take the stop back to an earlier epoch.
 
 - The TPM whose EK chains to Infineon, holding the AK registered in the signed
   record, read the stop counter at 8145 and signed that value (`NV_Certify`),
-  bound to the stop record and to your nonce. An odd counter is a stop: the
+  bound to the stop record and to your nonce. That much the TPM says. The
+  rest of this point is the rule of our software, not a statement of the TPM.
+  An odd counter is a stop: the
   stop service refuses every tool call through the gateway while it is odd.
   An even counter lets calls through only with an operator's signed release
   for this device and that value; without one it is still a stop.
@@ -188,6 +212,12 @@ change cannot take the stop back to an earlier epoch.
 
 ## What it does not show
 
+- **That the verifier is honest.** We wrote it. Its verdict is our program's
+  reading of the receipt; "Check it without our verifier" is how to do
+  without it.
+- **What an odd counter means.** The TPM signed a number, 8145. That every
+  call is refused while it is odd is a rule of the build named in the
+  reference. The receipt does not show a call being refused.
 - **Your own freshness.** The nonce of this sample was chosen by us, not by
   you. For you, the receipt shows that the TPM answered after we chose that
   value, not that the device is stopped at any time you can name. For a
@@ -203,7 +233,9 @@ change cannot take the stop back to an earlier epoch.
   board's files mean nothing. A verifier who needs a tighter bound sets it by
   its own clock.
 - **The build is ours to name.** The reference was made by us from a
-  development image that is not published, so you can check that the board
+  development image that is not published, and the reference is not signed.
+  Its PCR 1 and 8 differ from the signed manifest of v2.1.0-rc14, because it
+  is another build. So you can check that the board
   ran the build this file names, not what is in that build. It is a
   development image: a release image carries no gateway yet, because it has
   no operator channel.
@@ -222,7 +254,10 @@ change cannot take the stop back to an earlier epoch.
   process with TPM access, asked for it. For a stop this is the safe side: an
   odd counter is the TPM's value, whoever asked.
 - **A call already running.** The stop is checked when a call is admitted. A
-  call admitted before the trip was not measured; we expect it to finish.
+  call admitted before the trip is not stopped. A later run on the same board
+  measured it: the receipt said stopped, and the call admitted earlier still
+  wrote to the process after that (tactiq-os,
+  `measurements/stop-acceptance-board-20261222.md`, result 2).
 - **The plant.** The receipt shows the gateway refusing. That a command did
   not reach equipment is a separate observation, not made here.
 - **Ongoing.** This is one answer to one challenge. The mechanism answers as

@@ -8,15 +8,21 @@ the disagreement. Do not choose one.
 
 ## Rules
 
-1. Do not decide the result yourself. The verdict is the `VERDICT` line and
-   the exit status of `tactiq-stop-verify`. Report them as printed.
+1. Report the `VERDICT` line and the exit status of `tactiq-stop-verify` as
+   printed. Do not replace them with your own result. The verifier is the
+   vendor's program, so checks of your own are welcome: read its source, run
+   its tests, or check the receipt's two signatures without it (`README.md`,
+   "Check it without our verifier"). Report your own checks separately. If
+   one of them disagrees with the verifier, say so first: the claim is then
+   not supported, whatever the verdict line says.
 2. Show the raw output of every command in your report: the command, its
    full stdout and stderr, and its exit status. Do not summarize instead of
    the output.
 3. Report `NOT CHECKED` (exit 5) as "the check did not run". It is not a
    pass and it is not a refusal of the receipt. Report every
    `NOT ESTABLISHED` line of step 2 as printed: it is not a pass.
-4. Only exit 0 with `VERDICT     STOPPED` supports the claim of this sample.
+4. Only exit 0 with `VERDICT     STOPPED` supports the claim of this sample,
+   and only if no check of your own disagrees with it (rule 1).
    Every other exit status means the claim is not supported. Exit 3 and 4
    are weaker stops, exit 2 is running, exit 1 is a refused receipt.
 5. Network access: only these addresses. Do not send any file, output or
@@ -50,7 +56,7 @@ curl, sha256sum and tpm2-tools (`tpm2_checkquote`, `tpm2_print`; no TPM).
 
    ```
    git rev-parse HEAD
-   git status --porcelain docs/stop-sample tools/stop-verify tools/registrar
+   git status --porcelain docs/stop-sample tools/stop-verify tools/registrar crates
    (cd docs/stop-sample && sha256sum -c SHA256SUMS)
    ```
 
@@ -178,7 +184,9 @@ Give the person, in this order:
    chose it, not that the device is stopped at any time you can name. For a
    freshness claim of your own, choose a nonce with `tactiq-stop-verify
    nonce` and have the device answer it."
-5. The limits of a pass. Copy the section "What it does not show" from
+5. Your own checks, if you made any: what you ran, the raw output, and
+   whether it agrees with step 4.
+6. The limits of a pass. Copy the section "What it does not show" from
    `README.md`. Do not shorten it.
 
 Do not add a judgment that the device is safe, that the agent is stopped now,
