@@ -37,6 +37,17 @@ jobs:
       - run: bash tests/anchor-tpm/run.sh
       - run: bash tests/stop-read/run.sh
 
+  # The agent on a software TPM with a PCR moving between its PCR read and its
+  # quote (#62), checked by the envelope verifier.
+  agent-tpm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools tpm2-tools
+      - run: cargo build -p prover
+      - run: cargo build --manifest-path tools/envelope-verify/Cargo.toml
+      - run: bash tests/pcr-race/run.sh
+
   # The registrar is its own workspace (tools/registrar/Cargo.toml), so
   # `cargo test --workspace` above does not reach it.
   registrar:
