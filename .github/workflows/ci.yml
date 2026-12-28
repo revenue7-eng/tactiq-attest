@@ -47,6 +47,7 @@ jobs:
       - run: cargo build -p prover
       - run: cargo build --manifest-path tools/envelope-verify/Cargo.toml
       - run: bash tests/pcr-race/run.sh
+      - run: bash tests/ima/run.sh
 
   # The registrar is its own workspace (tools/registrar/Cargo.toml), so
   # `cargo test --workspace` above does not reach it.
@@ -68,6 +69,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --manifest-path tools/envelope-verify/Cargo.toml
+  # The second implementation, and both of them on the evidence of a release.
+  two-verifiers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y golang-go python3-cryptography
+      - run: cargo build --release --manifest-path tools/envelope-verify/Cargo.toml
+      - run: cd tools/envelope-verify-go && go vet . && go build -o /tmp/tqverify .
+      - run: |
+          base=https://github.com/revenue7-eng/tactiq-os/releases/download/v2.1.0-rc16
+          curl -sSfL --retry 3 -o /tmp/evidence.tgz "$base/l3-evidence-rc16.tar.gz"
+          curl -sSfL --retry 3 -o /tmp/pcr-ref.json "$base/pcr-reference-rock5a.json"
+          printf '%s  %s\n' 49fa89917a216dcf99885d02b8fd0a8853c10300cb9fd6e25c0420ade0e2d060 /tmp/evidence.tgz b5d5f46e23ed211c094a47b6d5864e433be92816db5051664b90b50876000a8f /tmp/pcr-ref.json | sha256sum -c -
+          tar -xzf /tmp/evidence.tgz -C /tmp
+          /usr/bin/python3 tools/envelope-verify-go/compare.py tools/envelope-verify/target/release/tactiq-envelope-verify /tmp/tqverify /tmp/l3-evidence-rc16 /tmp/pcr-ref.json
   # Tags-block code points, bidirectional controls and zero-width characters
   # change what a reader (human or model) takes a file to say without changing
   # what is shown. Same check as tactiq-os; the script there is the original.

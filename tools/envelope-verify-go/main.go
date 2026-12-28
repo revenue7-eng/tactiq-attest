@@ -7,8 +7,9 @@
 // crates/attest-* and tools/independent was not read.
 //
 // Usage:
-//   tqverify -stem S -ak ak.pub -device ID -ref pcr-ref.json -slot A
-//            [-nonce HEX] [-highest N] [-ima LIST]
+//
+//	tqverify -stem S -ak ak.pub -device ID -ref pcr-ref.json -slot A
+//	         [-nonce HEX] [-highest N] [-ima LIST [-log-pcrs 10,11,12]]
 //
 // Exit 0 and "VERDICT ACCEPT", or exit 1 and "VERDICT REJECT <reason>".
 // Every reason found is printed; the verdict names the first in check order.
@@ -333,6 +334,22 @@ func selected(sel []byte) []int {
 	return idx
 }
 
+// missing: the keys of want that idx does not have, sorted.
+func missing[T any](idx []int, want map[int]T) []int {
+	have := map[int]bool{}
+	for _, i := range idx {
+		have[i] = true
+	}
+	var out []int
+	for i := range want {
+		if !have[i] {
+			out = append(out, i)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 func composite(idx []int, val map[int][]byte) []byte {
 	h := sha256.New()
 	for _, i := range idx {
@@ -352,7 +369,19 @@ func main() {
 	nonceHex := flag.String("nonce", "", "verifier nonce, hex")
 	highest := flag.String("highest", "", "highest counter already accepted")
 	imaPath := flag.String("ima", "", "IMA binary measurement list")
+	logPCRs := flag.String("log-pcrs", "", "with -ima: PCRs the accepted build's IMA policy extends")
 	flag.Parse()
+	named := map[int]bool{}
+	if *logPCRs != "" {
+		for _, x := range strings.Split(*logPCRs, ",") {
+			i, err := strconv.Atoi(x)
+			if err != nil || i < 0 || i > 23 || *imaPath == "" {
+				fmt.Fprintln(os.Stderr, "bad -log-pcrs, or no -ima given with it")
+				os.Exit(2)
+			}
+			named[i] = true
+		}
+	}
 	if *stem == "" || *akPath == "" || *device == "" || *refPath == "" || *slot == "" {
 		flag.Usage()
 		os.Exit(2)
@@ -483,6 +512,26 @@ func main() {
 	for i, v := range ref {
 		vals[i] = v
 	}
+	// What the quote leaves out is not known, whatever the rest of it says.
+	if out := missing(idx, ref); len(out) > 0 {
+		finish("UnrecognizedState", fmt.Sprintf("the quote leaves out PCR %v, which the reference fixes", out))
+	}
+	var entries []imaEntry
+	if *imaPath != "" {
+		if entries, err = parseIMA(readFile(*imaPath)); err != nil {
+			finish("Malformed", err.Error())
+		}
+		must := map[int]bool{10: true} // boot_aggregate, the first entry of every list
+		for i := range named {
+			must[i] = true
+		}
+		for _, e := range entries {
+			must[int(e.pcr)] = true
+		}
+		if out := missing(idx, must); len(out) > 0 {
+			finish("UnrecognizedState", fmt.Sprintf("the quote leaves out PCR %v, which the IMA policy extends", out))
+		}
+	}
 	if len(beyond) == 0 {
 		if !bytes.Equal(composite(idx, vals), q.pcrDigest) {
 			fail("UnrecognizedState", "quoted PCRs are not the reference's for slot "+*slot)
@@ -490,10 +539,6 @@ func main() {
 	} else if *imaPath == "" {
 		fail("UnrecognizedState", fmt.Sprintf("quote covers PCR %v beyond the reference and no IMA list was given", beyond))
 	} else {
-		entries, err := parseIMA(readFile(*imaPath))
-		if err != nil {
-			finish("Malformed", err.Error())
-		}
 		run := map[int][]byte{}
 		for _, i := range beyond {
 			run[i] = make([]byte, 32)

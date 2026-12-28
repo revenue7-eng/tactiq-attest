@@ -73,6 +73,9 @@ for form, name in ((1, "list-sha1.bin"), (256, "list-sha256.bin")):
 write("list-edited.bin", [entry(pcr, p, 1, edit=(i == 2)) for i, (pcr, p) in enumerate(ents)])
 # the first three entries only: shorter than what the quote covers
 write("list-short.bin", [entry(pcr, p, 1) for pcr, p in ents[:3]])
+# the entries of a PCR the envelope leaves out, struck from the list as well
+write("list-only10.bin", [entry(pcr, p, 1) for pcr, p in ents if pcr == 10])
+write("list-no10.bin", [entry(pcr, p, 1) for pcr, p in ents if pcr != 10])
 # one byte of the last path flipped, digest left as it was
 b = bytearray(open(f"{d}/list-sha1.bin", "rb").read()); b[-3] ^= 1
 open(f"{d}/list-bytes.bin", "wb").write(b)
@@ -104,11 +107,20 @@ refuse "a byte edited, digest not fixed"       "not a binary IMA list"  "$s" "${
 echo "== the quoted set decides which PCRs the list must explain"
 TACTIQ_PCR_SPEC=sha256:0,1,2,3,4,5,6,7,8,9,10 "$agent" attest --nonce "$n" > /dev/null || exit 1
 s10=$(newest)
-accept "envelope quoting 0-10 only"          "PCR 11, 12 in the list but not quoted" "$s10" "${base[@]}" --ima-log "$tmp/list-sha1.bin"
+refuse "envelope quoting 0-10, list with 11 and 12" "does not quote PCR 11, 12" "$s10" "${base[@]}" --ima-log "$tmp/list-sha1.bin"
+# The list is the device's too: the same envelope with those entries struck out.
+accept "the same, entries struck from the list"     "no --log-pcrs given" "$s10" "${base[@]}" --ima-log "$tmp/list-only10.bin"
+refuse "the same, against the PCRs of the build"    "does not quote PCR 11, 12" "$s10" "${base[@]}" --ima-log "$tmp/list-only10.bin" --log-pcrs 10,11,12
+TACTIQ_PCR_SPEC=sha256:0,1,2,3,4,5,6,7,8,9,11,12 "$agent" attest --nonce "$n" > /dev/null || exit 1
+sno10=$(newest)
+refuse "envelope leaving out PCR 10"                "does not quote PCR 10;" "$sno10" "${base[@]}" --ima-log "$tmp/list-sha1.bin"
+refuse "the same, entries struck from the list"     "does not quote PCR 10;" "$sno10" "${base[@]}" --ima-log "$tmp/list-no10.bin"
+accept "every PCR of the build quoted"              "through entry 5 of 7" "$s" "${base[@]}" --ima-log "$tmp/list-sha1.bin" --log-pcrs 10,11,12
+refuse "--log-pcrs without a list"                  "needs --ima-log" "$s" "${base[@]}" --log-pcrs 10,11,12
 TACTIQ_PCR_SPEC=sha256:0,1,2,3,4,5,6,7,8,9 "$agent" attest --nonce "$n" > /dev/null || exit 1
 s9=$(newest)
 refuse "envelope quoting 0-9 with --ima-log" "quotes no PCR beyond"  "$s9" "${base[@]}" --ima-log "$tmp/list-sha1.bin"
-accept "the same envelope without it"        "PCR 0, 1, 2"           "$s9" "${base[@]}"
+accept "the same envelope without it"        "what ran after the boot"           "$s9" "${base[@]}"
 python3 -I - "$tmp/ref.json" "$tmp/ref11.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1])); r["pcr"]["11"] = "00" * 32
