@@ -38,7 +38,15 @@
 //!                    the reference must not list a PCR the list extends. The
 //!                    check finds the prefix of the list whose replay, with the
 //!                    reference's PCRs, gives the quoted digest; entries after
-//!                    it were measured after the quote.
+//!                    it were measured after the quote. The envelope must quote
+//!                    PCR 10 and every PCR the list extends: a PCR left out of
+//!                    the quote would leave its entries unchecked.
+//!   --log-pcrs LIST  with --ima-log: the PCRs the device's IMA policy extends,
+//!                    as `10,11,12`, from the build's published description and
+//!                    not from the device. The envelope must quote all of them.
+//!                    The list comes from the device, so without this option a
+//!                    PCR missing from the quote and struck from the list as
+//!                    well is not noticed; the output says so.
 //!
 //! The check is `attest_appraise::authenticate_envelope` and
 //! `attest_appraise::appraise`, stateless. It answers: was this envelope
@@ -64,7 +72,7 @@ use sha2::{Digest, Sha256};
 
 const SHA256: u16 = 0x000B;
 
-const USAGE: &str = "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N] [--nonce HEX] [--ima-log FILE]";
+const USAGE: &str = "usage:\n  tactiq-envelope-verify check STEM --ak FILE --device ID --pcr-ref FILE [--slot A|B] [--highest-accepted N] [--nonce HEX] [--ima-log FILE [--log-pcrs LIST]]";
 
 /// Accepted length of a verifier nonce in bytes, inclusive: the bounds of
 /// `attest_stop::NONCE_MIN` and `NONCE_MAX`, which the agent applies too.
@@ -96,12 +104,13 @@ struct Opts<'a> {
     highest: Option<u64>,
     nonce: Option<Vec<u8>>,
     ima_log: Option<&'a str>,
+    log_pcrs: Option<Vec<u32>>,
 }
 
 fn opts(a: &[String]) -> Result<Opts<'_>, String> {
     let stem = a.first().filter(|s| !s.starts_with("--")).ok_or(USAGE)?;
-    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest, mut nonce, mut ima_log) =
-        (None, None, None, None, None, None, None);
+    let (mut ak, mut device, mut pcr_ref, mut slot, mut highest, mut nonce, mut ima_log, mut log_pcrs) =
+        (None, None, None, None, None, None, None, None);
     let mut i = 1;
     while i < a.len() {
         let val = a.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", a[i]))?;
@@ -121,9 +130,13 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
                 nonce = Some(n)
             }
             "--ima-log" => ima_log = Some(val),
+            "--log-pcrs" => log_pcrs = Some(pcr_list(val).map_err(|e| format!("--log-pcrs {val:?}: {e}"))?),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
         i += 2;
+    }
+    if log_pcrs.is_some() && ima_log.is_none() {
+        return Err("--log-pcrs needs --ima-log: without the list those PCRs have no value to compare".into());
     }
     Ok(Opts {
         stem,
@@ -134,7 +147,35 @@ fn opts(a: &[String]) -> Result<Opts<'_>, String> {
         highest,
         nonce,
         ima_log,
+        log_pcrs,
     })
+}
+
+/// PCR numbers separated by commas, sorted, each once.
+fn pcr_list(s: &str) -> Result<Vec<u32>, String> {
+    let mut v = Vec::new();
+    for x in s.split(',') {
+        match x.parse::<u32>() {
+            Ok(i) if i < 24 => v.push(i),
+            _ => return Err(format!("{x:?} is not a PCR number")),
+        }
+    }
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
+}
+
+/// The PCR the kernel extends with the first entry of every list
+/// (`boot_aggregate`), and with every rule that names no other.
+const IMA_PCR: u32 = 10;
+
+/// The PCRs an envelope checked with a list must have quoted: PCR 10, those
+/// the list extends and those the verifier named.
+fn must_quote(in_list: &[u32], named: &[u32]) -> Vec<u32> {
+    let mut v = [&[IMA_PCR], in_list, named].concat();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Largest input read, except the IMA list (ima::MAX_LIST, which the parser
@@ -260,9 +301,17 @@ fn check(a: &[String]) -> Result<u8, String> {
             if !unexplained.is_empty() {
                 println!("ima note    PCR {} quoted but never extended by the list: taken as reset (all zero)", names(&unexplained));
             }
-            let skipped: Vec<u32> = in_list.iter().copied().filter(|i| !extra.contains(i)).collect();
-            if !skipped.is_empty() {
-                println!("ima note    PCR {} in the list but not quoted: those entries are not checked", names(&skipped));
+            let left_out: Vec<u32> = must_quote(in_list, o.log_pcrs.as_deref().unwrap_or(&[]))
+                .into_iter()
+                .filter(|i| !quoted.contains(i))
+                .collect();
+            if !left_out.is_empty() {
+                println!("refused at  ima: the envelope does not quote PCR {}; what was measured into it is not shown", names(&left_out));
+                println!("VERDICT     REJECT {:?}", attest_appraise::Reason::UnrecognizedState);
+                return Ok(1);
+            }
+            if o.log_pcrs.is_none() {
+                println!("ima note    no --log-pcrs given: a PCR absent from both the quote and the list would not be noticed");
             }
             let prefixes = ima::replay(entries, &extra);
             let cs: Vec<[u8; 32]> = prefixes
@@ -318,6 +367,9 @@ fn check(a: &[String]) -> Result<u8, String> {
     let refs = ReferenceSet::new(PcrSelection::from_canonical(&selection), composites);
     let v = appraise(&auth, &refs);
     println!("build       PCR {pcrs} against {}{ref_note}{ima_note}", o.pcr_ref);
+    if ima_list.is_none() {
+        println!("not shown   what ran after the boot: no --ima-log given, only the reference's PCRs are compared");
+    }
     match (o.highest, o.nonce.is_some()) {
         (None, false) => println!("not shown   that this is the device's latest envelope: that needs the highest counter already accepted from it, or a nonce"),
         (None, true) => println!("freshness   the TPM signed after you chose the nonce; using each nonce once is up to you"),
@@ -494,6 +546,17 @@ mod tests {
         let sel = encode_pcr_selection(SHA256, [0xFF, 0x1F, 0x00]);
         assert_eq!(selected(&sel).unwrap(), (0..=12).collect::<Vec<u32>>());
         assert!(selected(&encode_pcr_selection(0x0004, [1, 0, 0])).is_err());
+    }
+
+    #[test]
+    fn an_envelope_with_a_list_must_quote_ten_the_lists_and_the_named_pcrs() {
+        assert_eq!(must_quote(&[], &[]), [10]);
+        assert_eq!(must_quote(&[12], &[]), [10, 12]);
+        assert_eq!(must_quote(&[10, 12], &[10, 11, 12]), [10, 11, 12]);
+        assert_eq!(pcr_list("12,10,10").unwrap(), [10, 12]);
+        for bad in ["", "10,", "24", "-1", "10 11", "x"] {
+            assert!(pcr_list(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
